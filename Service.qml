@@ -23,6 +23,8 @@ Singleton {
   property string outputBuffer: ""
   property string errorBuffer: ""
   property bool canceling: false
+  property bool timedOut: false
+  property int fetchWatchdogMs: 240000
 
   readonly property string pluginDir: Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "").replace(/\/$/, "")
   readonly property string fetchScript: pluginDir + "/dexcom_fetch.py"
@@ -94,6 +96,8 @@ Singleton {
       "--minutes", "1440",
       "--max-count", "288"
     ]
+    timedOut = false
+    fetchWatchdog.restart()
     fetchProcess.running = true
   }
 
@@ -106,6 +110,7 @@ Singleton {
       canceling = true
       fetchProcess.running = false
     } else {
+      fetchWatchdog.stop()
       checking = false
     }
   }
@@ -140,6 +145,9 @@ Singleton {
       onStreamFinished: root.errorBuffer = String(text || "").trim().slice(0, 500)
     }
     onExited: function(exitCode) {
+      fetchWatchdog.stop()
+      var timedOut = root.timedOut
+      root.timedOut = false
       if (root.canceling) {
         root.canceling = false
         root.checking = false
@@ -148,7 +156,9 @@ Singleton {
       }
       root.checking = false
       if (root.paused) return
-      var result = DexcomModel.parseFetchPayload(root.outputBuffer)
+      var result = timedOut
+        ? {ok: false, error: "fetch timed out"}
+        : DexcomModel.parseFetchPayload(root.outputBuffer)
       if (result.ok) {
         root.mgdl = result.mgdl
         root.trend = result.trend
@@ -164,8 +174,29 @@ Singleton {
         root.ageSec = -1
         root.stampedAt = ""
         root.history = []
-        root.lastError = result.error || (root.errorBuffer !== "" ? root.errorBuffer : ("exit " + exitCode))
+          root.lastError = result.error || (root.errorBuffer !== "" ? root.errorBuffer : ("exit " + exitCode))
       }
+    }
+    // Quickshell drops a process that fails to start without emitting exited,
+    // so runningChanged is the only settle signal for that path.
+    onRunningChanged: {
+      if (running || !root.checking) return
+      fetchWatchdog.stop()
+      root.checking = false
+      root.canceling = false
+      if (root.lastError === "")
+        root.lastError = root.errorBuffer !== "" ? root.errorBuffer : "fetch process failed to start"
+    }
+  }
+
+  Timer {
+    id: fetchWatchdog
+    interval: root.fetchWatchdogMs
+    repeat: false
+    onTriggered: {
+      if (!root.checking || root.canceling || !fetchProcess.running) return
+      root.timedOut = true
+      fetchProcess.running = false
     }
   }
 

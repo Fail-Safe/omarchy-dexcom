@@ -48,6 +48,21 @@ ShellRoot {
     function payloadReady(number) {
         return !service.checking && service.stampedAt === "fixture-" + number
     }
+    function finished() {
+        counts.reload()
+        return JSON.parse(counts.text()).finished
+    }
+    property string swapTarget: ""
+    property string swapDone: ""
+    Process {
+        id: helperSwap
+        onExited: root.swapDone = root.swapTarget
+    }
+    function swapHelper(target, source) {
+        root.swapTarget = target
+        helperSwap.command = ["cp", source, HELPERPATH]
+        helperSwap.running = true
+    }
     Component.onCompleted: {
         service.settings = {glucoseUnit: "mmol/L", refreshIntervalSec: 600}
         service.refresh()
@@ -59,7 +74,7 @@ ShellRoot {
         onTriggered: {
             root.ticks++
             try {
-                verify(ticks < 100, "transition timed out")
+                verify(ticks < 400, "transition timed out")
                 switch (stage) {
                 case 0:
                     if (ticks < 6) return
@@ -134,7 +149,56 @@ ShellRoot {
                 case 11:
                     if (service.attachedWidgets !== 0 || ticks < 6) return
                     verify(started() === 5, "unexpected final fetch")
-                    console.log("DEXCOM_LIFECYCLE_PASSED")
+                    swapHelper("bad", BADHELPER)
+                    advance(); break
+                case 12:
+                    if (root.swapDone !== "bad") return
+                    first = consumer.createObject(root)
+                    advance(); break
+                case 13:
+                    if (ticks < 8) return
+                    verify(!service.checking, "failed process start left checking stuck")
+                    verify(service.lastError === "fetch process failed to start",
+                        "failed start error mismatch: " + service.lastError)
+                    verify(started() === 5, "failed start counted as fetch")
+                    swapHelper("good", GOODHELPER)
+                    advance(); break
+                case 14:
+                    if (root.swapDone !== "good") return
+                    service.refresh()
+                    advance(); break
+                case 15:
+                    if (!payloadReady(6)) return
+                    verify(started() === 6, "recovery fetch mismatch")
+                    verify(first.service.badgeText === "5.0 →", "recovery lost payload")
+                    swapHelper("slow", SLOWHELPER)
+                    advance(); break
+                case 16:
+                    if (root.swapDone !== "slow") return
+                    service.fetchWatchdogMs = 300
+                    service.refresh()
+                    advance(); break
+                case 17:
+                    if (service.checking || started() !== 7) return
+                    verify(service.lastError === "fetch timed out",
+                        "watchdog error mismatch: " + service.lastError)
+                    service.fetchWatchdogMs = 240000
+                    swapHelper("good", GOODHELPER)
+                    advance(); break
+                case 18:
+                    if (root.swapDone !== "good") return
+                    service.refresh()
+                    advance(); break
+                case 19:
+                    if (!payloadReady(8)) return
+                    verify(started() === 8 && finished() === 6, "post-watchdog fetch mismatch")
+                    verify(first.service.badgeText === "5.0 →", "post-watchdog lost payload")
+                    first.destroy(); first = null
+                    advance(); break
+                case 20:
+                    if (service.attachedWidgets !== 0 || ticks < 6) return
+                    verify(started() === 8, "unexpected fetch after teardown")
+                    console.warn("DEXCOM_LIFECYCLE_PASSED")
                     stop(); Qt.quit()
                 }
             } catch (error) {
@@ -172,24 +236,39 @@ print(json.dumps({"ok": True, "mgdl": 90, "trend": "Flat", "ageSec": 0,
         {"epochSec": now - 300, "mgdl": 95}, {"epochSec": now, "mgdl": 90}]}))
 ''')
             helper.chmod(0o700)
+            good = directory / "python3.good"
+            good.write_text(helper.read_text())
+            good.chmod(0o700)
+            bad = directory / "python3.bad"
+            bad.write_text("#!/dexcom-missing-interpreter\nprint('unreachable')\n")
+            bad.chmod(0o700)
+            slow = directory / "python3.slow"
+            slow.write_text(helper.read_text().replace(
+                "time.sleep(1 if invocation == 4 else 0.2)", "time.sleep(5)"))
+            slow.chmod(0o700)
             config = directory / "shell.qml"
             config.write_text(qml.replace("PLUGIN", json.dumps(ROOT.as_uri()))
-                              .replace("COUNTS", json.dumps(str(counts))))
+                              .replace("COUNTS", json.dumps(str(counts)))
+                              .replace("HELPERPATH", json.dumps(str(helper)))
+                              .replace("GOODHELPER", json.dumps(str(good)))
+                              .replace("BADHELPER", json.dumps(str(bad)))
+                              .replace("SLOWHELPER", json.dumps(str(slow))))
             env = {**os.environ, "QT_QPA_PLATFORM": "offscreen",
                    "QT_QUICK_BACKEND": "software", "QT_QPA_PLATFORMTHEME": "",
+                   "WLR_BACKENDS": "headless",
                    "XDG_RUNTIME_DIR": tmp, "XDG_CACHE_HOME": tmp,
                    "XDG_STATE_HOME": tmp, "DEXCOM_TEST_COUNTS": str(counts),
                    "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", "")}
             try:
                 result = subprocess.run([shutil.which("qs"), "-p", str(config)],
-                                        capture_output=True, text=True, timeout=30, env=env)
+                                        capture_output=True, text=True, timeout=90, env=env)
             except subprocess.TimeoutExpired as exc:
                 self.fail(f"Quickshell timed out: {exc.stdout!r} {exc.stderr!r}")
             output = result.stdout + result.stderr
             self.assertEqual(result.returncode, 0, output)
             self.assertIn("DEXCOM_LIFECYCLE_PASSED", output)
             self.assertNotIn("DEXCOM_LIFECYCLE_FAILED", output)
-            self.assertEqual(json.loads(counts.read_text()), {"started": 5, "finished": 4})
+            self.assertEqual(json.loads(counts.read_text()), {"started": 8, "finished": 6})
 
 
 if __name__ == "__main__":
