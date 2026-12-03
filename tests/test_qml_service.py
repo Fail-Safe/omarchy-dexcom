@@ -160,6 +160,13 @@ ShellRoot {
                     verify(!service.checking, "failed process start left checking stuck")
                     verify(service.lastError === "fetch process failed to start",
                         "failed start error mismatch: " + service.lastError)
+                    verify(service.mgdl === -1 && service.ageSec === -1
+                        && service.stampedAt === "" && service.history.length === 0,
+                        "failed start left stale reading visible")
+                    verify(first.service.badgeText === "--", "failed start badge still shows reading")
+                    verify(first.service.status().indexOf("offline") >= 0
+                        && first.service.status().indexOf("fetch process failed to start") >= 0,
+                        "failed start status does not show offline/error")
                     verify(started() === 5, "failed start counted as fetch")
                     swapHelper("good", GOODHELPER)
                     advance(); break

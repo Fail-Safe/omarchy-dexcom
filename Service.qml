@@ -182,8 +182,18 @@ Singleton {
     onRunningChanged: {
       if (running || !root.checking) return
       fetchWatchdog.stop()
+      var canceled = root.canceling
       root.checking = false
       root.canceling = false
+      if (canceled) return
+      // A failed launch produced no new reading; do not keep presenting the
+      // previous value and its now-frozen age as current in the bar/panel.
+      root.mgdl = -1
+      root.trend = "None"
+      root.arrow = ""
+      root.ageSec = -1
+      root.stampedAt = ""
+      root.history = []
       if (root.lastError === "")
         root.lastError = root.errorBuffer !== "" ? root.errorBuffer : "fetch process failed to start"
     }
