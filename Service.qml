@@ -13,7 +13,9 @@ Singleton {
   property int mgdl: -1
   property string trend: "None"
   property string arrow: ""
-  property int ageSec: -1
+  // -1 means Dexcom did not send a usable timestamp. Never store "now" here.
+  property int epochSec: -1
+  property int clockSec: 0
   property string stampedAt: ""
   property var history: []
   property int chartHours: 4
@@ -36,10 +38,17 @@ Singleton {
   readonly property int urgentLowMgdl: Math.min(lowMgdl, boundedInt("urgentLowMgdl", 54, 40, 80))
   readonly property int urgentHighMgdl: Math.max(highMgdl, boundedInt("urgentHighMgdl", 250, 180, 400))
   readonly property string healthLevel: DexcomModel.healthLevel(mgdl, urgentLowMgdl, lowMgdl, highMgdl, urgentHighMgdl)
-  readonly property color healthColor: DexcomModel.healthColor(healthLevel)
-  readonly property color badgeTextColor: DexcomModel.badgeTextColor(healthLevel)
+  // Age follows the real stamp and the clock, so a reading can become stale
+  // between polls. Live uses the glucose band; stale and unknown use gray so
+  // an old value is not shown as a current in-range, high, or low result.
+  // Chart points keep their own range colors.
+  readonly property int ageSec: DexcomModel.ageSeconds(epochSec, clockSec)
+  readonly property string readingState: DexcomModel.readingState(epochSec, clockSec)
+  readonly property string displayLevel: DexcomModel.displayLevel(healthLevel, readingState)
+  readonly property color healthColor: DexcomModel.healthColor(displayLevel)
+  readonly property color badgeTextColor: DexcomModel.badgeTextColor(displayLevel)
   readonly property string glucoseText: DexcomModel.formatGlucose(mgdl, glucoseUnit)
-  readonly property string badgeText: mgdl < 0 ? "--" : (DexcomModel.formatGlucoseNumber(mgdl, glucoseUnit) + (arrow !== "" ? " " + arrow : ""))
+  readonly property string badgeText: DexcomModel.readingBadgeText(mgdl, glucoseUnit, arrow, readingState)
   readonly property string ageText: DexcomModel.formatAge(ageSec)
   readonly property var chartPoints: DexcomModel.historyForHours(history, chartHours)
   readonly property var chartStats: DexcomModel.historyStats(chartPoints)
@@ -76,6 +85,12 @@ Singleton {
     if (configured !== "") return configured
     return Quickshell.env("HOME") + "/.config/omarchy/dexcom-share.json"
   }
+
+  function touchClock() {
+    clockSec = Math.floor(Date.now() / 1000)
+  }
+
+  Component.onCompleted: touchClock()
 
   function setChartHours(hours) {
     var value = parseInt(String(hours), 10)
@@ -127,11 +142,11 @@ Singleton {
   }
 
   function status() {
-    return (mgdl < 0 ? "offline" : glucoseText + " " + arrow)
-      + (ageSec >= 0 ? " (" + ageText + ")" : "")
-      + (history && history.length ? (", " + history.length + " pts") : "")
-      + (paused ? ", paused" : (checking ? ", checking" : ""))
-      + (lastError !== "" ? ", error=" + lastError : "")
+    return DexcomModel.readingStatus(
+      mgdl, glucoseText, arrow, ageSec, ageText, readingState,
+      history && history.length ? history.length : 0,
+      paused, checking, lastError
+    )
   }
 
   Process {
@@ -159,11 +174,15 @@ Singleton {
       var result = timedOut
         ? {ok: false, error: "fetch timed out"}
         : DexcomModel.parseFetchPayload(root.outputBuffer)
+      root.touchClock()
       if (result.ok) {
+        // History stays, including when the newest stamp is old. readingState
+        // turns that into a stale badge. A missing stamp stays epochSec -1
+        // and the badge shows unavailable; it is not given the current time.
         root.mgdl = result.mgdl
         root.trend = result.trend
         root.arrow = result.arrow
-        root.ageSec = result.ageSec
+        root.epochSec = result.epochSec
         root.stampedAt = result.stampedAt
         root.history = result.history || []
         root.lastError = ""
@@ -171,10 +190,10 @@ Singleton {
         root.mgdl = -1
         root.trend = "None"
         root.arrow = ""
-        root.ageSec = -1
+        root.epochSec = -1
         root.stampedAt = ""
         root.history = []
-          root.lastError = result.error || (root.errorBuffer !== "" ? root.errorBuffer : ("exit " + exitCode))
+        root.lastError = result.error || (root.errorBuffer !== "" ? root.errorBuffer : ("exit " + exitCode))
       }
     }
     // Quickshell drops a process that fails to start without emitting exited,
@@ -191,7 +210,7 @@ Singleton {
       root.mgdl = -1
       root.trend = "None"
       root.arrow = ""
-      root.ageSec = -1
+      root.epochSec = -1
       root.stampedAt = ""
       root.history = []
       if (root.lastError === "")
@@ -216,6 +235,17 @@ Singleton {
     running: root.attachedWidgets > 0 && !root.paused
     triggeredOnStart: true
     onTriggered: root.refresh()
+  }
+
+  // Refresh can be as slow as 10 minutes, so a reading can cross the
+  // 15-minute stale threshold without another Share poll. Pause stops
+  // fetches only; the clock keeps moving.
+  Timer {
+    interval: 15000
+    repeat: true
+    running: root.attachedWidgets > 0
+    triggeredOnStart: true
+    onTriggered: root.touchClock()
   }
 
   IpcHandler {

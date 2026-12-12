@@ -161,6 +161,7 @@ ShellRoot {
                     verify(service.lastError === "fetch process failed to start",
                         "failed start error mismatch: " + service.lastError)
                     verify(service.mgdl === -1 && service.ageSec === -1
+                        && service.epochSec === -1
                         && service.stampedAt === "" && service.history.length === 0,
                         "failed start left stale reading visible")
                     verify(first.service.badgeText === "--", "failed start badge still shows reading")
@@ -276,6 +277,150 @@ print(json.dumps({"ok": True, "mgdl": 90, "trend": "Flat", "ageSec": 0,
             self.assertIn("DEXCOM_LIFECYCLE_PASSED", output)
             self.assertNotIn("DEXCOM_LIFECYCLE_FAILED", output)
             self.assertEqual(json.loads(counts.read_text()), {"started": 8, "finished": 6})
+
+    def test_old_and_unknown_timestamps_are_not_live(self):
+        qml = r'''import QtQuick
+import Quickshell
+import Quickshell.Io
+import PLUGIN as Dexcom
+ShellRoot {
+    id: root
+    readonly property var service: Dexcom.Service
+    property var widget: null
+    property int stage: 0
+    property int ticks: 0
+    FileView { id: counts; path: COUNTS; blockAllReads: true }
+    Component {
+        id: consumer
+        QtObject {
+            readonly property var service: Dexcom.Service
+            Component.onCompleted: service.attachWidget()
+            Component.onDestruction: if (service) service.detachWidget()
+        }
+    }
+    function verify(condition, message) {
+        if (!condition) throw new Error("stage " + stage + ": " + message)
+    }
+    function started() {
+        counts.reload()
+        return JSON.parse(counts.text()).started
+    }
+    Component.onCompleted: {
+        service.settings = {glucoseUnit: "mg/dL", refreshIntervalSec: 600}
+        widget = consumer.createObject(root)
+    }
+    Timer {
+        interval: 50; repeat: true; running: true
+        onTriggered: {
+            root.ticks++
+            try {
+                verify(ticks < 400, "transition timed out")
+                switch (stage) {
+                case 0:
+                    if (service.checking || service.readingState !== "stale") return
+                    verify(service.history.length === 2, "old history dropped")
+                    verify(service.history[0].mgdl === 130 && service.history[1].mgdl === 140,
+                        "old history values")
+                    verify(service.epochSec === service.history[1].epochSec, "epoch was rewritten")
+                    verify(service.ageSec >= 900, "old reading age " + service.ageSec)
+                    verify(service.mgdl === 140, "stale value discarded")
+                    verify(service.badgeText === "stale", "old badge " + service.badgeText)
+                    verify(service.displayLevel === "unknown", "old reading still health-colored")
+                    verify(service.status().indexOf("stale") >= 0, "status " + service.status())
+                    service.refresh()
+                    stage++; ticks = 0; break
+                case 1:
+                    if (service.checking || started() !== 2 || service.readingState !== "unknown") return
+                    verify(service.badgeText === "--", "unknown badge " + service.badgeText)
+                    verify(service.epochSec === -1, "unknown epoch " + service.epochSec)
+                    verify(service.ageSec === -1, "unknown age " + service.ageSec)
+                    verify(service.stampedAt === "", "unknown stampedAt " + service.stampedAt)
+                    verify(service.history.length === 0, "unknown timestamp was plotted")
+                    verify(service.mgdl === 119, "unknown value cleared like a failed start")
+                    verify(service.status().indexOf("unavailable") >= 0, "status " + service.status())
+                    verify(service.status().indexOf("ago") < 0, "unknown status invented an age")
+                    service.refresh()
+                    stage++; ticks = 0; break
+                case 2:
+                    if (service.checking || started() !== 3 || service.readingState !== "live") return
+                    verify(service.badgeText === "108 →", "fresh badge " + service.badgeText)
+                    verify(service.displayLevel === "ok", "fresh level " + service.displayLevel)
+                    verify(service.history.length === 1 && service.history[0].mgdl === 108, "fresh history")
+                    verify(started() === 3, "fresh fetch count")
+                    service.clockSec = service.epochSec + 900
+                    verify(service.readingState === "stale", "clock did not make the reading stale")
+                    verify(service.badgeText === "stale", "aged badge " + service.badgeText)
+                    verify(service.history.length === 1, "aging cleared history")
+                    verify(started() === 3, "aging fetched again")
+                    service.clockSec = service.epochSec + 30
+                    verify(service.readingState === "live", "reading did not become live again")
+                    verify(service.badgeText === "108 →", "restored badge " + service.badgeText)
+                    console.warn("DEXCOM_FRESHNESS_PASSED")
+                    stop(); Qt.quit()
+                }
+            } catch (error) {
+                console.error("DEXCOM_FRESHNESS_FAILED: " + error)
+                stop(); Qt.quit()
+            }
+        }
+    }
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="dexcom-fresh-") as tmp:
+            directory = Path(tmp)
+            counts = directory / "counts.json"
+            counts.write_text(json.dumps({"started": 0}))
+            bin_dir = directory / "bin"
+            bin_dir.mkdir()
+            helper = bin_dir / "python3"
+            helper.write_text("#!" + sys.executable + "\n" + r'''import json, os, time
+from pathlib import Path
+path = Path(os.environ["DEXCOM_TEST_COUNTS"])
+counts = json.loads(path.read_text())
+counts["started"] += 1
+invocation = counts["started"]
+pending = path.with_suffix(".tmp")
+pending.write_text(json.dumps(counts))
+pending.replace(path)
+time.sleep(0.2)
+now = int(time.time())
+if invocation == 1:
+    latest = now - 3600
+    earlier = now - 7200
+    payload = {"ok": True, "mgdl": 140, "trend": "SingleUp", "ageSec": now - latest,
+        "epochSec": latest, "stampedAt": "fixture-stale", "history": [
+            {"epochSec": earlier, "mgdl": 130, "trend": "Flat", "ageSec": now - earlier},
+            {"epochSec": latest, "mgdl": 140, "trend": "SingleUp", "ageSec": now - latest}]}
+elif invocation == 2:
+    payload = {"ok": True, "mgdl": 119, "trend": "Flat", "ageSec": -1,
+        "epochSec": None, "stampedAt": "", "history": []}
+else:
+    latest = now - 30
+    payload = {"ok": True, "mgdl": 108, "trend": "Flat", "ageSec": 30,
+        "epochSec": latest, "stampedAt": "fixture-fresh", "history": [
+            {"epochSec": latest, "mgdl": 108, "trend": "Flat", "ageSec": 30}]}
+print(json.dumps(payload))
+''')
+            helper.chmod(0o700)
+            config = directory / "shell.qml"
+            config.write_text(qml.replace("PLUGIN", json.dumps(ROOT.as_uri()))
+                              .replace("COUNTS", json.dumps(str(counts))))
+            env = {**os.environ, "QT_QPA_PLATFORM": "offscreen",
+                   "QT_QUICK_BACKEND": "software", "QT_QPA_PLATFORMTHEME": "",
+                   "WLR_BACKENDS": "headless",
+                   "XDG_RUNTIME_DIR": tmp, "XDG_CACHE_HOME": tmp,
+                   "XDG_STATE_HOME": tmp, "DEXCOM_TEST_COUNTS": str(counts),
+                   "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", "")}
+            try:
+                result = subprocess.run([shutil.which("qs"), "-p", str(config)],
+                                        capture_output=True, text=True, timeout=30, env=env)
+            except subprocess.TimeoutExpired as exc:
+                self.fail(f"Quickshell timed out: {exc.stdout!r} {exc.stderr!r}")
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("DEXCOM_FRESHNESS_PASSED", output)
+            self.assertNotIn("DEXCOM_FRESHNESS_FAILED", output)
+            self.assertEqual(json.loads(counts.read_text())["started"], 3)
 
 
 if __name__ == "__main__":

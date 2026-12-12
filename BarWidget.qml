@@ -20,6 +20,7 @@ BarWidget {
   readonly property string trend: service ? service.trend : "None"
   readonly property int ageSec: service ? service.ageSec : -1
   readonly property string ageText: service ? service.ageText : "unknown"
+  readonly property string readingState: service ? service.readingState : "unknown"
   readonly property bool checking: service ? service.checking : false
   readonly property bool paused: service ? service.paused : false
   readonly property string lastError: service ? service.lastError : "Service unavailable"
@@ -198,7 +199,8 @@ BarWidget {
 
       var label = root.formatMgdlFull(hp.mgdl)
       var sub = DexcomModel.formatClock(hp.epochSec)
-      if (hp.ageSec >= 0) sub = sub + (sub !== "" ? " · " : "") + DexcomModel.formatAge(hp.ageSec)
+      var pointAge = hp.epochSec > 0 ? Math.max(0, nowSec - hp.epochSec) : -1
+      if (pointAge >= 0) sub = sub + (sub !== "" ? " · " : "") + DexcomModel.formatAge(pointAge)
       ctx.font = "bold 12px sans-serif"
       var labelW = Math.max(ctx.measureText(label).width, ctx.measureText(sub).width) + 16
       var labelH = 36
@@ -274,9 +276,8 @@ BarWidget {
     fixedWidth: Style.space(52)
     active: false
     useActiveColor: false
-    tooltipText: root.mgdl < 0
-      ? ("Dexcom: offline" + (root.lastError !== "" ? " — " + root.lastError : ""))
-      : ("Dexcom: " + root.glucoseText + " " + root.arrow + " · " + root.ageText + (root.paused ? " (paused)" : ""))
+    tooltipText: DexcomModel.readingTooltip(
+      root.mgdl, root.glucoseText, root.arrow, root.ageText, root.readingState, root.paused, root.lastError)
 
     Rectangle {
       anchors.centerIn: parent
@@ -284,7 +285,7 @@ BarWidget {
       height: Style.space(21)
       radius: height / 2
       color: root.healthColor
-      opacity: root.paused ? 0.55 : 1
+      opacity: root.paused ? 0.55 : (root.readingState === "stale" ? 0.75 : 1)
 
       Behavior on color { ColorAnimation { duration: 160 } }
       Behavior on opacity { NumberAnimation { duration: 120 } }
@@ -362,8 +363,8 @@ BarWidget {
 
             PanelHero {
               Layout.fillWidth: true
-              title: root.mgdl < 0 ? "Offline" : root.glucoseText + " " + root.arrow
-              meta: root.mgdl < 0 ? "Dexcom Share" : (root.trend + " · " + root.ageText)
+              title: DexcomModel.readingTitle(root.mgdl, root.glucoseText, root.arrow, root.readingState)
+              meta: DexcomModel.readingMeta(root.trend, root.ageText, root.readingState, root.mgdl)
               foreground: root.healthColor
               fontFamily: panel.fontFamily
               iconComponent: Component {
@@ -380,10 +381,12 @@ BarWidget {
 
             Text {
               Layout.fillWidth: true
-              text: root.paused ? "Monitoring paused" : root.checking ? "Fetching…" : root.lastError
+              text: DexcomModel.readingStatusMessage(
+                root.mgdl, root.glucoseText, root.ageText, root.readingState, root.paused, root.checking, root.lastError)
               textFormat: Text.PlainText
               visible: text !== ""
-              color: root.lastError !== "" && !root.paused && !root.checking ? "#ef4444" : panel.dim
+              color: DexcomModel.readingStatusIsError(
+                root.mgdl, root.readingState, root.paused, root.checking, root.lastError) ? "#ef4444" : panel.dim
               font.family: panel.fontFamily
               font.pixelSize: Style.font.bodySmall
               wrapMode: Text.WordWrap
