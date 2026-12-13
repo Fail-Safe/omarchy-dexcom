@@ -240,7 +240,7 @@ now = int(time.time())
 counts["finished"] += 1
 save()
 print(json.dumps({"ok": True, "mgdl": 90, "trend": "Flat", "ageSec": 0,
-    "stampedAt": "fixture-" + str(invocation), "history": [
+    "epochSec": now, "stampedAt": "fixture-" + str(invocation), "history": [
         {"epochSec": now - 300, "mgdl": 95}, {"epochSec": now, "mgdl": 90}]}))
 ''')
             helper.chmod(0o700)

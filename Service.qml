@@ -50,7 +50,7 @@ Singleton {
   readonly property string glucoseText: DexcomModel.formatGlucose(mgdl, glucoseUnit)
   readonly property string badgeText: DexcomModel.readingBadgeText(mgdl, glucoseUnit, arrow, readingState)
   readonly property string ageText: DexcomModel.formatAge(ageSec)
-  readonly property var chartPoints: DexcomModel.historyForHours(history, chartHours)
+  readonly property var chartPoints: DexcomModel.historyForHours(history, chartHours, clockSec)
   readonly property var chartStats: DexcomModel.historyStats(chartPoints)
 
   onCredentialsPathChanged: {

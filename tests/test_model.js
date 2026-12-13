@@ -109,6 +109,15 @@ const windowed = context.historyForHours(
 assertEq(windowed.length, 1, "historyForHours window")
 assertEq(windowed[0].mgdl, 110, "historyForHours keeps recent")
 
+const moving = [
+  { mgdl: 100, epochSec: 1000 },
+  { mgdl: 110, epochSec: 5000 },
+]
+assertEq(context.historyForHours(moving, 1, 4600).length, 2, "both points inside the hour")
+const laterWindow = context.historyForHours(moving, 1, 4600 + 3600)
+assertEq(laterWindow.length, 1, "chart window moves with the clock")
+assertEq(laterWindow[0].mgdl, 110, "moved window keeps the newer point")
+
 const stats = context.historyStats(history)
 assertEq(stats.count, 2, "stats count")
 assertEq(stats.min, 100, "stats min")
@@ -162,8 +171,9 @@ assertEq(ok.trend, "Steady", "ok trend remapped")
 assertEq(ok.arrow, "→", "ok arrow")
 assertEq(ok.ageSec, 42, "ok age")
 assertEq(ok.history.length, 1, "ok history")
-assertEq(ok.epochSec, 1000, "epoch from history when top-level omitted")
-assert(ok.epochSec !== Math.floor(Date.now() / 1000), "history epoch is not now")
+assertEq(ok.history[0].epochSec, 1000, "history stamp kept")
+assertEq(ok.epochSec, -1, "missing epoch does not borrow history time")
+assert(ok.epochSec !== Math.floor(Date.now() / 1000), "missing epoch is not now")
 
 // Freshness: 15 minutes is three Share intervals. Old history stays; the badge
 // does not. A missing timestamp is unknown, even if ageSec claims 0.
@@ -179,6 +189,13 @@ const almost = now - context.STALE_AFTER_SEC + 5
 assertEq(context.readingState(almost, now), "live", "just under the threshold")
 assertEq(context.readingState(almost, now + 5), "stale", "becomes stale as the clock advances")
 assertEq(context.ageSeconds(-1, now), -1, "unknown age")
+assertEq(context.FUTURE_TOLERANCE_SEC, 300, "future skew tolerance is 5 minutes")
+assertEq(context.ageSeconds(now + 60, now), 0, "one minute ahead is skew")
+assertEq(context.readingState(now + 60, now), "live", "within-tolerance future is live")
+assertEq(context.readingState(now + 300, now), "live", "300s ahead is still inside tolerance")
+assertEq(context.ageSeconds(now + 3600, now), -1, "one hour ahead is unknown")
+assertEq(context.readingState(now + 3600, now), "unknown", "one hour ahead is unavailable")
+assertEq(context.readingBadgeText(108, "mg/dL", "→", context.readingState(now + 3600, now)), "--", "future badge")
 assertEq(context.readingState(now - 10, 0), "unknown", "a stopped clock is not fresh")
 assertEq(context.readingState(null, now), "unknown", "null epoch")
 assertEq(context.healthColor(context.displayLevel("ok", "stale")), "#6b7280", "stale is not in-range green")
@@ -255,6 +272,29 @@ assertEq(
   "unknown status line"
 )
 assert(!context.readingStatusIsError(119, "unknown", false, false, ""), "unknown time is not a fetch error")
+
+const untimedNewest = context.parseFetchPayload(JSON.stringify({
+  ok: true,
+  mgdl: 180,
+  trend: "Flat",
+  epochSec: null,
+  ageSec: -1,
+  stampedAt: "",
+  history: [
+    { mgdl: 130, epochSec: now - 900, trend: "Flat", ageSec: 900 },
+    { mgdl: 140, epochSec: now - 120, trend: "Flat", ageSec: 120 },
+  ],
+}))
+assertEq(untimedNewest.mgdl, 180, "untimed newest value kept")
+assertEq(untimedNewest.epochSec, -1, "untimed newest does not borrow a fresh history time")
+assertEq(untimedNewest.history.length, 2, "stamped history kept beside an untimed newest row")
+assertEq(context.readingState(untimedNewest.epochSec, now), "unknown", "untimed newest is unavailable")
+assertEq(
+  context.readingBadgeText(untimedNewest.mgdl, "mg/dL", untimedNewest.arrow, context.readingState(untimedNewest.epochSec, now)),
+  "--",
+  "untimed newest badge"
+)
+assertEq(context.readingState(untimedNewest.history[1].epochSec, now), "live", "kept history row would have looked live")
 
 const freshReading = context.parseFetchPayload(JSON.stringify({
   ok: true,
