@@ -181,6 +181,114 @@ function formatAge(seconds) {
   return hours + "h ago"
 }
 
+// Share publishes about every 5 minutes (dexcom_fetch --max-count: 288 ~= 24h).
+// One missed upload plus normal Share delay stays live. At 15 minutes the
+// reading is no longer current. Callers re-check this against the clock
+// between fetches. A missing timestamp is "unknown", never the current time.
+var STALE_AFTER_SEC = 15 * 60
+
+function ageSeconds(epochSec, nowSec) {
+  var epoch = parseInt(epochSec, 10)
+  var now = parseInt(nowSec, 10)
+  if (!isFinite(epoch) || epoch <= 0) return -1
+  if (!isFinite(now) || now <= 0) return -1
+  return Math.max(0, now - epoch)
+}
+
+function readingState(epochSec, nowSec) {
+  var age = ageSeconds(epochSec, nowSec)
+  if (age < 0) return "unknown"
+  if (age >= STALE_AFTER_SEC) return "stale"
+  return "live"
+}
+
+function displayLevel(level, state) {
+  if (state !== "live") return "unknown"
+  if (!level) return "unknown"
+  return level
+}
+
+function readingBadgeText(mgdl, unit, arrow, state) {
+  if (state === "stale") return "stale"
+  if (state !== "live") return "--"
+  var number = formatGlucoseNumber(mgdl, unit)
+  if (number === "--") return "--"
+  if (!arrow) return number
+  return number + " " + arrow
+}
+
+function readingTitle(mgdl, glucoseText, arrow, state) {
+  if (!isFinite(mgdl) || mgdl < 0) return "Offline"
+  if (state !== "live" && state !== "stale") return "Unavailable"
+  if (!arrow) return glucoseText
+  return glucoseText + " " + arrow
+}
+
+function readingMeta(trend, ageText, state, mgdl) {
+  if (!isFinite(mgdl) || mgdl < 0) return "Dexcom Share"
+  if (state === "stale") return "Stale · " + ageText
+  if (state !== "live") return "Timestamp unknown"
+  return trend + " · " + ageText
+}
+
+function readingTooltip(mgdl, glucoseText, arrow, ageText, state, paused, lastError) {
+  var pause = paused ? " (paused)" : ""
+  var withArrow = glucoseText + (arrow ? " " + arrow : "")
+  if (state === "stale") return "Dexcom: stale — " + withArrow + " · " + ageText + pause
+  if (!isFinite(mgdl) || mgdl < 0)
+    return "Dexcom: offline" + (lastError ? " — " + lastError : "")
+  if (state !== "live") return "Dexcom: unavailable — timestamp unknown"
+  return "Dexcom: " + withArrow + " · " + ageText + pause
+}
+
+function readingStatusMessage(mgdl, glucoseText, ageText, state, paused, checking, lastError) {
+  if (paused) return "Monitoring paused"
+  if (checking) return "Fetching…"
+  if (state === "stale") return "Last reading is stale · " + ageText
+  if (isFinite(mgdl) && mgdl >= 0 && state !== "live") return glucoseText + " · timestamp unknown"
+  return lastError ? String(lastError) : ""
+}
+
+function readingStatusIsError(mgdl, state, paused, checking, lastError) {
+  if (paused || checking || !lastError) return false
+  if (state === "stale") return false
+  if (isFinite(mgdl) && mgdl >= 0 && state !== "live") return false
+  return true
+}
+
+function readingStatus(mgdl, glucoseText, arrow, ageSec, ageText, state, historyCount, paused, checking, lastError) {
+  var head = "offline"
+  var value = glucoseText + (arrow ? " " + arrow : "")
+  if (isFinite(mgdl) && mgdl >= 0 && state === "live") head = value
+  else if (isFinite(mgdl) && mgdl >= 0 && state === "stale") head = "stale " + value
+  else if (isFinite(mgdl) && mgdl >= 0) head = "unavailable"
+  var text = head
+  if (isFinite(ageSec) && ageSec >= 0) text += " (" + ageText + ")"
+  else if (isFinite(mgdl) && mgdl >= 0 && state !== "live" && state !== "stale")
+    text += " (timestamp unknown)"
+  if (historyCount > 0) text += ", " + historyCount + " pts"
+  if (paused) text += ", paused"
+  else if (checking) text += ", checking"
+  if (lastError) text += ", error=" + lastError
+  return text
+}
+
+function finiteEpoch(value) {
+  var epoch = parseInt(value, 10)
+  if (!isFinite(epoch) || epoch <= 0) return -1
+  return epoch
+}
+
+function latestHistoryEpoch(history) {
+  var best = -1
+  if (!history || !history.length) return best
+  for (var i = 0; i < history.length; i++) {
+    var epoch = history[i] && history[i].epochSec
+    if (isFinite(epoch) && epoch > best) best = epoch
+  }
+  return best > 0 ? best : -1
+}
+
 function normalizeHistory(rawHistory) {
   var points = []
   if (!rawHistory || !rawHistory.length) return points
@@ -290,6 +398,12 @@ function parseFetchPayload(raw) {
   }
   var mgdl = parseInt(data.mgdl, 10)
   if (!isFinite(mgdl)) return { ok: false, error: "Missing glucose value" }
+  var history = normalizeHistory(data.history)
+  // Prefer the explicit epoch. If a payload only timestamps history rows,
+  // use the newest of those. Never invent "now" from a missing stamp, and
+  // never parse stampedAt text (fixture ids are not clock times).
+  var epochSec = finiteEpoch(data.epochSec)
+  if (epochSec < 0) epochSec = latestHistoryEpoch(history)
   return {
     ok: true,
     mgdl: mgdl,
@@ -297,7 +411,8 @@ function parseFetchPayload(raw) {
     arrow: trendArrow(data.trend),
     stampedAt: data.stampedAt ? String(data.stampedAt) : "",
     ageSec: isFinite(parseInt(data.ageSec, 10)) ? parseInt(data.ageSec, 10) : -1,
-    history: normalizeHistory(data.history),
+    epochSec: epochSec,
+    history: history,
     error: ""
   }
 }

@@ -162,5 +162,134 @@ assertEq(ok.trend, "Steady", "ok trend remapped")
 assertEq(ok.arrow, "→", "ok arrow")
 assertEq(ok.ageSec, 42, "ok age")
 assertEq(ok.history.length, 1, "ok history")
+assertEq(ok.epochSec, 1000, "epoch from history when top-level omitted")
+assert(ok.epochSec !== Math.floor(Date.now() / 1000), "history epoch is not now")
+
+// Freshness: 15 minutes is three Share intervals. Old history stays; the badge
+// does not. A missing timestamp is unknown, even if ageSec claims 0.
+assertEq(context.STALE_AFTER_SEC, 15 * 60, "stale after 15 minutes")
+assertEq(context.readingBadgeText(90, "mmol/L", "→", "live"), "5.0 →", "fresh mmol badge")
+
+const wall = Math.floor(Date.now() / 1000)
+const now = 1800000000
+
+assertEq(context.readingState(now - 899, now), "live", "14m59s is live")
+assertEq(context.readingState(now - 900, now), "stale", "15m is stale")
+const almost = now - context.STALE_AFTER_SEC + 5
+assertEq(context.readingState(almost, now), "live", "just under the threshold")
+assertEq(context.readingState(almost, now + 5), "stale", "becomes stale as the clock advances")
+assertEq(context.ageSeconds(-1, now), -1, "unknown age")
+assertEq(context.readingState(now - 10, 0), "unknown", "a stopped clock is not fresh")
+assertEq(context.readingState(null, now), "unknown", "null epoch")
+assertEq(context.healthColor(context.displayLevel("ok", "stale")), "#6b7280", "stale is not in-range green")
+assertEq(context.healthColor(context.displayLevel("urgent", "stale")), "#6b7280", "stale urgent is not red")
+assertEq(context.healthColor(context.displayLevel("ok", "live")), "#22c55e", "live keeps its color")
+
+const oldReading = context.parseFetchPayload(JSON.stringify({
+  ok: true,
+  mgdl: 140,
+  trend: "SingleUp",
+  stampedAt: "2027-01-01T00:00:00Z",
+  ageSec: 3600,
+  epochSec: now - 3600,
+  history: [
+    { mgdl: 130, epochSec: now - 7200, trend: "Flat", ageSec: 7200 },
+    { mgdl: 140, epochSec: now - 3600, trend: "SingleUp", ageSec: 3600 },
+  ],
+}))
+assert(oldReading.ok, "old payload ok")
+assertEq(oldReading.history.length, 2, "old history retained")
+assertEq(oldReading.history[0].mgdl, 130, "older point kept")
+assertEq(oldReading.history[1].mgdl, 140, "latest old point kept")
+assertEq(oldReading.epochSec, now - 3600, "old epoch kept")
+assert(oldReading.epochSec !== wall, "old epoch is not now")
+assertEq(context.readingState(oldReading.epochSec, now), "stale", "old reading is stale")
+assertEq(context.readingBadgeText(oldReading.mgdl, "mg/dL", oldReading.arrow, "stale"), "stale", "stale badge")
+assertEq(context.displayLevel(context.healthLevel(140, 54, 70, 180, 250), "stale"), "unknown", "stale display level")
+assertEq(context.readingTitle(140, "140 mg/dL", "↑", "stale"), "140 mg/dL ↑", "stale panel title keeps the value")
+assertEq(context.readingMeta("Single-Up", "1h ago", "stale", 140), "Stale · 1h ago", "stale panel meta")
+assertEq(
+  context.readingTooltip(140, "140 mg/dL", "↑", "1h ago", "stale", false, ""),
+  "Dexcom: stale — 140 mg/dL ↑ · 1h ago",
+  "stale tooltip"
+)
+assertEq(
+  context.readingStatusMessage(140, "140 mg/dL", "1h ago", "stale", false, false, ""),
+  "Last reading is stale · 1h ago",
+  "stale status line"
+)
+assertEq(
+  context.readingStatus(140, "140 mg/dL", "↑", 3600, "1h ago", "stale", 2, false, false, ""),
+  "stale 140 mg/dL ↑ (1h ago), 2 pts",
+  "stale ipc status"
+)
+assert(!context.readingStatusIsError(140, "stale", false, false, ""), "stale is not a fetch error")
+
+const unknownReading = context.parseFetchPayload(JSON.stringify({
+  ok: true,
+  mgdl: 119,
+  trend: "Flat",
+  stampedAt: "2026-12-12T13:55:00Z",
+  ageSec: 0,
+  epochSec: null,
+  history: [],
+}))
+assert(unknownReading.ok, "unknown payload ok")
+assertEq(unknownReading.epochSec, -1, "missing epoch stays unknown")
+assertEq(unknownReading.stampedAt, "2026-12-12T13:55:00Z", "stamp text is not rewritten")
+assertEq(unknownReading.history.length, 0, "unknown time is not plotted")
+assertEq(unknownReading.ageSec, 0, "raw age field is not required to be -1")
+assert(unknownReading.epochSec !== wall, "missing timestamp was stamped now")
+assertEq(context.readingState(unknownReading.epochSec, wall), "unknown", "age 0 without a stamp is not live")
+assertEq(context.readingBadgeText(119, "mg/dL", "→", "unknown"), "--", "unknown badge")
+assertEq(context.readingTitle(119, "119 mg/dL", "→", "unknown"), "Unavailable", "unknown panel title")
+assertEq(context.readingMeta("Steady", "unknown", "unknown", 119), "Timestamp unknown", "unknown panel meta")
+assertEq(
+  context.readingTooltip(119, "119 mg/dL", "→", "unknown", "unknown", false, ""),
+  "Dexcom: unavailable — timestamp unknown",
+  "unknown tooltip"
+)
+assertEq(
+  context.readingStatusMessage(119, "119 mg/dL", "unknown", "unknown", false, false, ""),
+  "119 mg/dL · timestamp unknown",
+  "unknown status line"
+)
+assert(!context.readingStatusIsError(119, "unknown", false, false, ""), "unknown time is not a fetch error")
+
+const freshReading = context.parseFetchPayload(JSON.stringify({
+  ok: true,
+  mgdl: 108,
+  trend: "Flat",
+  epochSec: now - 30,
+  ageSec: 30,
+  stampedAt: "2027-01-01T01:00:00Z",
+  history: [{ mgdl: 108, epochSec: now - 30, trend: "Flat", ageSec: 30 }],
+}))
+assert(freshReading.ok, "fresh payload ok")
+assertEq(freshReading.epochSec, now - 30, "fresh epoch")
+assertEq(freshReading.history.length, 1, "fresh history")
+assertEq(context.readingState(freshReading.epochSec, now), "live", "fresh state")
+assertEq(context.readingBadgeText(freshReading.mgdl, "mg/dL", freshReading.arrow, "live"), "108 →", "fresh badge")
+assertEq(context.readingTitle(108, "108 mg/dL", "→", "live"), "108 mg/dL →", "fresh title")
+assertEq(context.readingMeta("Steady", "30s ago", "live", 108), "Steady · 30s ago", "fresh meta")
+assertEq(context.readingStatusMessage(108, "108 mg/dL", "30s ago", "live", false, true, ""), "Fetching…", "checking line")
+assertEq(context.readingStatusMessage(108, "108 mg/dL", "30s ago", "live", true, false, "err"), "Monitoring paused", "pause line")
+
+assertEq(context.readingTitle(-1, "--", "", "unknown"), "Offline", "failed reading title")
+assertEq(context.readingBadgeText(-1, "mg/dL", "", "unknown"), "--", "failed reading badge")
+assertEq(
+  context.readingTooltip(-1, "--", "", "unknown", "unknown", false, "fetch process failed to start"),
+  "Dexcom: offline — fetch process failed to start",
+  "failed start tooltip"
+)
+assert(
+  context.readingStatusIsError(-1, "unknown", false, false, "fetch process failed to start"),
+  "failed start stays an error"
+)
+assertEq(
+  context.readingStatus(-1, "--", "", -1, "unknown", "unknown", 0, false, false, "fetch process failed to start"),
+  "offline, error=fetch process failed to start",
+  "failed start status"
+)
 
 console.log("DexcomModel tests passed")

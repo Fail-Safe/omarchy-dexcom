@@ -352,19 +352,27 @@ def read_glucose(creds: dict, session_id: str, minutes: int = 1440, max_count: i
     return None, last_error
 
 
-def parse_stamp(entry: dict) -> tuple[int, int]:
+def parse_stamp(entry: dict) -> tuple[int | None, int]:
+    """Return ``(epoch_seconds, age_seconds)`` for a Share glucose entry.
+
+    Prefer WT, then ST, then DT. Share encodes these as ``Date(milliseconds)``
+    with an optional numeric zone suffix; the milliseconds are already a UTC
+    epoch, so the suffix is not applied again. A missing or unparseable stamp
+    returns ``(None, -1)``. The current time is never substituted.
+    """
     now = int(time.time())
     for key in ("WT", "ST", "DT"):
         value = entry.get(key)
         if not isinstance(value, str):
             continue
-        match = re.search(r"Date\((\d+)\)", value)
+        match = re.search(r"Date\((\d+)(?:[+-]\d{4})?\)", value)
         if not match:
             continue
-        millis = int(match.group(1))
-        stamped = millis // 1000
+        stamped = int(match.group(1)) // 1000
+        if stamped <= 0:
+            continue
         return stamped, max(0, now - stamped)
-    return now, -1
+    return None, -1
 
 
 def normalize_entry(entry: dict) -> dict | None:
@@ -379,6 +387,14 @@ def normalize_entry(entry: dict) -> dict | None:
     if trend is None:
         trend = entry.get("TrendArrow") or "None"
     stamped_at, age_sec = parse_stamp(entry)
+    if stamped_at is None:
+        return {
+            "mgdl": mgdl_int,
+            "trend": trend,
+            "stampedAt": "",
+            "ageSec": -1,
+            "epochSec": None,
+        }
     return {
         "mgdl": mgdl_int,
         "trend": trend,
@@ -389,23 +405,44 @@ def normalize_entry(entry: dict) -> dict | None:
 
 
 def normalize(entries: list) -> dict:
-    points = []
+    stamped_points = []
+    unstamped_points = []
     for entry in entries:
         point = normalize_entry(entry)
-        if point is not None:
-            points.append(point)
-    if not points:
+        if point is None:
+            continue
+        if point["epochSec"] is None:
+            unstamped_points.append(point)
+        else:
+            stamped_points.append(point)
+    if not stamped_points and not unstamped_points:
         emit({"ok": False, "error": "Glucose value missing"}, 1)
-    # Dexcom usually returns newest-first; sort ascending for charts.
-    points.sort(key=lambda item: item["epochSec"])
-    latest = points[-1]
+    if stamped_points:
+        # Dexcom usually returns newest-first; sort ascending for charts.
+        # Points with no timestamp are not placed at "now" and are left out of
+        # history. The newest real stamp is the reading the widget can age.
+        stamped_points.sort(key=lambda item: item["epochSec"])
+        latest = stamped_points[-1]
+        return {
+            "ok": True,
+            "mgdl": latest["mgdl"],
+            "trend": latest["trend"],
+            "stampedAt": latest["stampedAt"],
+            "ageSec": latest["ageSec"],
+            "epochSec": latest["epochSec"],
+            "history": stamped_points,
+        }
+    # Every value lacked a usable timestamp. Keep the first Share row (newest
+    # first) but do not invent a clock time or a chart point.
+    latest = unstamped_points[0]
     return {
         "ok": True,
         "mgdl": latest["mgdl"],
         "trend": latest["trend"],
-        "stampedAt": latest["stampedAt"],
-        "ageSec": latest["ageSec"],
-        "history": points,
+        "stampedAt": "",
+        "ageSec": -1,
+        "epochSec": None,
+        "history": [],
     }
 
 

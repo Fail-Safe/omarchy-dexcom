@@ -8,6 +8,7 @@ import io
 import json
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -56,9 +57,27 @@ class ParseStampTests(unittest.TestCase):
         self.assertEqual(stamped, 1700000000)
 
     def test_missing_stamp_returns_negative_age(self):
-        stamped, age = df.parse_stamp({})
+        with unittest.mock.patch.object(df.time, "time", return_value=1_700_000_000):
+            for entry in ({}, {"WT": "not-a-date"}, {"WT": 12}, {"DT": None}, {"ST": "Date(nope)"}):
+                stamped, age = df.parse_stamp(entry)
+                self.assertIsNone(stamped)
+                self.assertEqual(age, -1)
+                self.assertNotEqual(stamped, 1_700_000_000)
+
+    def test_unparseable_wt_falls_through_to_st(self):
+        stamped, age = df.parse_stamp({"WT": "nope", "ST": "Date(1700000000000)"})
+        self.assertEqual(stamped, 1700000000)
+        self.assertGreaterEqual(age, 0)
+
+    def test_parses_zone_suffix_without_applying_it_again(self):
+        stamped, _age = df.parse_stamp({"DT": "/Date(1700000000000-0400)/"})
+        self.assertEqual(stamped, 1700000000)
+
+    def test_non_positive_stamp_is_not_a_clock_time(self):
+        with unittest.mock.patch.object(df.time, "time", return_value=1_700_000_000):
+            stamped, age = df.parse_stamp({"WT": "Date(0)"})
+        self.assertIsNone(stamped)
         self.assertEqual(age, -1)
-        self.assertIsInstance(stamped, int)
 
 
 class NormalizeEntryTests(unittest.TestCase):
@@ -76,10 +95,14 @@ class NormalizeEntryTests(unittest.TestCase):
         self.assertEqual(point["epochSec"], 1700000000)
 
     def test_falls_back_to_trend_arrow(self):
-        point = df.normalize_entry({"Value": "95", "TrendArrow": "SingleUp"})
+        with unittest.mock.patch.object(df.time, "time", return_value=1_700_000_000):
+            point = df.normalize_entry({"Value": "95", "TrendArrow": "SingleUp"})
         assert point is not None
         self.assertEqual(point["mgdl"], 95)
         self.assertEqual(point["trend"], "SingleUp")
+        self.assertIsNone(point["epochSec"])
+        self.assertEqual(point["stampedAt"], "")
+        self.assertEqual(point["ageSec"], -1)
 
     def test_rejects_missing_or_bad_value(self):
         self.assertIsNone(df.normalize_entry({}))
@@ -98,8 +121,82 @@ class NormalizeTests(unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["mgdl"], 110)
         self.assertEqual(payload["trend"], "SingleUp")
+        self.assertEqual(payload["epochSec"], 1700000300)
         self.assertEqual(len(payload["history"]), 2)
         self.assertEqual(payload["history"][0]["mgdl"], 100)
+
+    def test_old_reading_keeps_real_timestamp_and_history(self):
+        now = 1_700_000_000
+        latest = now - 3600
+        earlier = now - 7200
+        with unittest.mock.patch.object(df.time, "time", return_value=now):
+            payload = df.normalize(
+                [
+                    {"Value": 130, "Trend": "Flat", "WT": f"Date({earlier * 1000})"},
+                    {"Value": 140, "Trend": "SingleUp", "WT": f"Date({latest * 1000})"},
+                ]
+            )
+        self.assertEqual(payload["mgdl"], 140)
+        self.assertEqual(payload["epochSec"], latest)
+        self.assertEqual(payload["ageSec"], 3600)
+        self.assertNotEqual(payload["epochSec"], now)
+        self.assertEqual(
+            payload["stampedAt"],
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(latest)),
+        )
+        self.assertEqual([point["mgdl"] for point in payload["history"]], [130, 140])
+        self.assertEqual(payload["history"][1]["epochSec"], latest)
+
+    def test_fresh_reading_keeps_recent_timestamp(self):
+        now = 1_700_000_000
+        latest = now - 120
+        with unittest.mock.patch.object(df.time, "time", return_value=now):
+            payload = df.normalize(
+                [{"Value": 108, "Trend": "Flat", "WT": f"Date({latest * 1000})"}]
+            )
+        self.assertEqual(payload["mgdl"], 108)
+        self.assertEqual(payload["epochSec"], latest)
+        self.assertEqual(payload["ageSec"], 120)
+        self.assertLess(payload["ageSec"], 15 * 60)
+        self.assertEqual(payload["history"][0]["epochSec"], latest)
+        self.assertEqual(payload["history"][0]["mgdl"], 108)
+
+    def test_missing_timestamp_is_not_replaced_with_now(self):
+        now = 1_700_000_000
+        with unittest.mock.patch.object(df.time, "time", return_value=now):
+            payload = df.normalize(
+                [
+                    {"Value": 119, "Trend": "DoubleUp"},
+                    {"Value": 121, "Trend": "Flat", "WT": "not-a-date"},
+                ]
+            )
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["mgdl"], 119)
+        self.assertIsNone(payload["epochSec"])
+        self.assertEqual(payload["ageSec"], -1)
+        self.assertEqual(payload["stampedAt"], "")
+        self.assertEqual(payload["history"], [])
+        self.assertNotEqual(
+            payload["stampedAt"],
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        )
+
+    def test_unstamped_point_is_not_sorted_as_now(self):
+        now = 1_700_000_000
+        earlier = now - 3600
+        with unittest.mock.patch.object(df.time, "time", return_value=now):
+            payload = df.normalize(
+                [
+                    {"Value": 180, "Trend": "Flat"},
+                    {"Value": 140, "Trend": "Flat", "WT": f"Date({earlier * 1000})"},
+                ]
+            )
+        self.assertEqual(payload["mgdl"], 140)
+        self.assertEqual(payload["epochSec"], earlier)
+        self.assertNotEqual(payload["epochSec"], now)
+        self.assertEqual(len(payload["history"]), 1)
+        self.assertEqual(payload["history"][0]["mgdl"], 140)
+        self.assertEqual(payload["history"][0]["epochSec"], earlier)
 
     def test_missing_points_exits(self):
         with unittest.mock.patch.object(df.sys.stdout, "write"):
