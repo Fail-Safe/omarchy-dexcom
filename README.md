@@ -78,6 +78,16 @@ If it still says offline or shows an error, see [Something went wrong?](#somethi
 
 In the panel you can pick **1h / 4h / 12h / 24h** history. The chart line is green in range, amber when high or low, and red for urgent highs/lows (based on your thresholds).
 
+## Reading freshness
+
+Dexcom Share sends a new reading about every 5 minutes. The newest one counts as current for **15 minutes**.
+
+- **Up to date:** the bar shows the number and trend arrow in the usual range color (green, amber, or red).
+- **Older than 15 minutes:** the bar chip turns gray and says `stale`. The panel still shows the last number, labeled `Stale · <age> ago`. Those readings stay on the chart.
+- **No timestamp, or a timestamp in the future:** the bar shows `--` and the panel says **Unavailable**. Older readings that did have a real time stay on the chart. The widget does not invent a clock time.
+
+The age is checked about every 15 seconds, so a reading can turn stale between refreshes.
+
 ## Common settings
 
 There is no settings window yet. Change options with a short terminal command.

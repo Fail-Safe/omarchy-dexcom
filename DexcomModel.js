@@ -186,12 +186,16 @@ function formatAge(seconds) {
 // reading is no longer current. Callers re-check this against the clock
 // between fetches. A missing timestamp is "unknown", never the current time.
 var STALE_AFTER_SEC = 15 * 60
+// A Share clock a few minutes ahead of this machine is skew. Further ahead
+// is not a usable timestamp, so the reading is unknown rather than live.
+var FUTURE_TOLERANCE_SEC = 300
 
 function ageSeconds(epochSec, nowSec) {
   var epoch = parseInt(epochSec, 10)
   var now = parseInt(nowSec, 10)
   if (!isFinite(epoch) || epoch <= 0) return -1
   if (!isFinite(now) || now <= 0) return -1
+  if (epoch - now > FUTURE_TOLERANCE_SEC) return -1
   return Math.max(0, now - epoch)
 }
 
@@ -279,15 +283,6 @@ function finiteEpoch(value) {
   return epoch
 }
 
-function latestHistoryEpoch(history) {
-  var best = -1
-  if (!history || !history.length) return best
-  for (var i = 0; i < history.length; i++) {
-    var epoch = history[i] && history[i].epochSec
-    if (isFinite(epoch) && epoch > best) best = epoch
-  }
-  return best > 0 ? best : -1
-}
 
 function normalizeHistory(rawHistory) {
   var points = []
@@ -312,7 +307,9 @@ function normalizeHistory(rawHistory) {
 function historyForHours(history, hours, nowSec) {
   var points = history || []
   var windowSec = Math.max(1, hours) * 3600
-  var cutoff = (isFinite(nowSec) ? nowSec : Math.floor(Date.now() / 1000)) - windowSec
+  var now = parseInt(nowSec, 10)
+  if (!isFinite(now) || now <= 0) now = Math.floor(Date.now() / 1000)
+  var cutoff = now - windowSec
   var filtered = []
   for (var i = 0; i < points.length; i++) {
     if (points[i].epochSec >= cutoff) filtered.push(points[i])
@@ -399,11 +396,10 @@ function parseFetchPayload(raw) {
   var mgdl = parseInt(data.mgdl, 10)
   if (!isFinite(mgdl)) return { ok: false, error: "Missing glucose value" }
   var history = normalizeHistory(data.history)
-  // Prefer the explicit epoch. If a payload only timestamps history rows,
-  // use the newest of those. Never invent "now" from a missing stamp, and
-  // never parse stampedAt text (fixture ids are not clock times).
+  // Use only the explicit epoch. A missing stamp must not borrow an older
+  // history time or the current clock, and stampedAt text is not a clock
+  // time (fixture ids are opaque).
   var epochSec = finiteEpoch(data.epochSec)
-  if (epochSec < 0) epochSec = latestHistoryEpoch(history)
   return {
     ok: true,
     mgdl: mgdl,

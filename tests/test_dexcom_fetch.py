@@ -79,6 +79,23 @@ class ParseStampTests(unittest.TestCase):
         self.assertIsNone(stamped)
         self.assertEqual(age, -1)
 
+    def test_future_stamp_within_tolerance_is_kept(self):
+        now = 1_700_000_000
+        ahead = now + 60
+        with unittest.mock.patch.object(df.time, "time", return_value=now):
+            stamped, age = df.parse_stamp({"WT": f"Date({ahead * 1000})"})
+        self.assertEqual(stamped, ahead)
+        self.assertEqual(age, 0)
+
+    def test_future_stamp_beyond_tolerance_is_unknown(self):
+        now = 1_700_000_000
+        ahead = now + 3600
+        with unittest.mock.patch.object(df.time, "time", return_value=now):
+            stamped, age = df.parse_stamp({"WT": f"Date({ahead * 1000})"})
+        self.assertIsNone(stamped)
+        self.assertEqual(age, -1)
+        self.assertNotEqual(stamped, ahead)
+
 
 class NormalizeEntryTests(unittest.TestCase):
     def test_normalizes_value_and_trend(self):
@@ -181,22 +198,25 @@ class NormalizeTests(unittest.TestCase):
             time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
         )
 
-    def test_unstamped_point_is_not_sorted_as_now(self):
+    def test_untimed_newest_row_keeps_stamped_history(self):
         now = 1_700_000_000
-        earlier = now - 3600
+        earlier = now - 600
+        older = earlier - 300
         with unittest.mock.patch.object(df.time, "time", return_value=now):
             payload = df.normalize(
                 [
                     {"Value": 180, "Trend": "Flat"},
                     {"Value": 140, "Trend": "Flat", "WT": f"Date({earlier * 1000})"},
+                    {"Value": 130, "Trend": "SingleUp", "WT": f"Date({older * 1000})"},
                 ]
             )
-        self.assertEqual(payload["mgdl"], 140)
-        self.assertEqual(payload["epochSec"], earlier)
+        self.assertEqual(payload["mgdl"], 180)
+        self.assertIsNone(payload["epochSec"])
+        self.assertEqual(payload["ageSec"], -1)
+        self.assertEqual(payload["stampedAt"], "")
         self.assertNotEqual(payload["epochSec"], now)
-        self.assertEqual(len(payload["history"]), 1)
-        self.assertEqual(payload["history"][0]["mgdl"], 140)
-        self.assertEqual(payload["history"][0]["epochSec"], earlier)
+        self.assertEqual([point["mgdl"] for point in payload["history"]], [130, 140])
+        self.assertEqual(payload["history"][1]["epochSec"], earlier)
 
     def test_missing_points_exits(self):
         with unittest.mock.patch.object(df.sys.stdout, "write"):

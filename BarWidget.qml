@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "DexcomModel.js" as DexcomModel
 
@@ -27,6 +28,7 @@ BarWidget {
   readonly property color healthColor: service ? service.healthColor : "#6b7280"
   readonly property string badgeText: service ? service.badgeText : "--"
   readonly property int chartHours: service ? service.chartHours : 4
+  readonly property int clockSec: service ? service.clockSec : 0
   readonly property var chartPoints: service ? service.chartPoints : []
   readonly property var chartStats: service ? service.chartStats : ({ count: 0, min: -1, max: -1, avg: -1 })
   readonly property int lowMgdl: service ? service.lowMgdl : 70
@@ -315,7 +317,7 @@ BarWidget {
     moduleName: root.moduleName
     manageIpc: false
 
-    readonly property color foreground: root.bar ? root.bar.foreground : Color.foreground
+    readonly property color foreground: root.bar ? root.bar.foreground : Commons.Color.foreground
     readonly property color dim: Qt.darker(foreground, 1.5)
     readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
 
@@ -492,6 +494,9 @@ BarWidget {
                 function onOpenedChanged() {
                   if (root.opened) Qt.callLater(chartCanvas.requestPaint)
                   else chartFrame.clearHover()
+                }
+                function onClockSecChanged() {
+                  if (root.opened) chartCanvas.requestPaint()
                 }
               }
             }

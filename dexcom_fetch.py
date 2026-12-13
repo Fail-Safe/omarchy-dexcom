@@ -49,6 +49,9 @@ PRIVATE_MODE_MASK = 0o077
 REQUEST_TIMEOUT_SEC = 12.0
 REQUEST_DEADLINE_SEC = 20.0
 READ_CHUNK_BYTES = 8192
+# A Share clock a few minutes ahead of this machine is skew, not a future
+# reading. Further ahead is not a usable timestamp.
+FUTURE_TOLERANCE_SEC = 300
 
 
 def emit(payload: dict, code: int = 0) -> NoReturn:
@@ -358,7 +361,8 @@ def parse_stamp(entry: dict) -> tuple[int | None, int]:
     Prefer WT, then ST, then DT. Share encodes these as ``Date(milliseconds)``
     with an optional numeric zone suffix; the milliseconds are already a UTC
     epoch, so the suffix is not applied again. A missing or unparseable stamp
-    returns ``(None, -1)``. The current time is never substituted.
+    returns ``(None, -1)``. The current time is never substituted. A stamp more
+    than ``FUTURE_TOLERANCE_SEC`` ahead of this machine is also unusable.
     """
     now = int(time.time())
     for key in ("WT", "ST", "DT"):
@@ -371,6 +375,8 @@ def parse_stamp(entry: dict) -> tuple[int | None, int]:
         stamped = int(match.group(1)) // 1000
         if stamped <= 0:
             continue
+        if stamped - now > FUTURE_TOLERANCE_SEC:
+            return None, -1
         return stamped, max(0, now - stamped)
     return None, -1
 
@@ -405,44 +411,37 @@ def normalize_entry(entry: dict) -> dict | None:
 
 
 def normalize(entries: list) -> dict:
-    stamped_points = []
-    unstamped_points = []
+    points = []
     for entry in entries:
         point = normalize_entry(entry)
-        if point is None:
-            continue
-        if point["epochSec"] is None:
-            unstamped_points.append(point)
-        else:
-            stamped_points.append(point)
-    if not stamped_points and not unstamped_points:
+        if point is not None:
+            points.append(point)
+    if not points:
         emit({"ok": False, "error": "Glucose value missing"}, 1)
-    if stamped_points:
-        # Dexcom usually returns newest-first; sort ascending for charts.
-        # Points with no timestamp are not placed at "now" and are left out of
-        # history. The newest real stamp is the reading the widget can age.
-        stamped_points.sort(key=lambda item: item["epochSec"])
-        latest = stamped_points[-1]
+    # Dexcom returns newest-first. Stamped rows are sorted ascending for the
+    # chart. An untimed first row is the value we cannot age: keep the older
+    # stamped rows as history instead of promoting one of them to a live reading.
+    stamped_points = [point for point in points if point["epochSec"] is not None]
+    stamped_points.sort(key=lambda item: item["epochSec"])
+    if points[0]["epochSec"] is None:
         return {
             "ok": True,
-            "mgdl": latest["mgdl"],
-            "trend": latest["trend"],
-            "stampedAt": latest["stampedAt"],
-            "ageSec": latest["ageSec"],
-            "epochSec": latest["epochSec"],
+            "mgdl": points[0]["mgdl"],
+            "trend": points[0]["trend"],
+            "stampedAt": "",
+            "ageSec": -1,
+            "epochSec": None,
             "history": stamped_points,
         }
-    # Every value lacked a usable timestamp. Keep the first Share row (newest
-    # first) but do not invent a clock time or a chart point.
-    latest = unstamped_points[0]
+    latest = stamped_points[-1]
     return {
         "ok": True,
         "mgdl": latest["mgdl"],
         "trend": latest["trend"],
-        "stampedAt": "",
-        "ageSec": -1,
-        "epochSec": None,
-        "history": [],
+        "stampedAt": latest["stampedAt"],
+        "ageSec": latest["ageSec"],
+        "epochSec": latest["epochSec"],
+        "history": stamped_points,
     }
 
 
