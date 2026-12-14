@@ -89,7 +89,8 @@ Covers `DexcomModel.js` (trends, units, payload parsing, range-colored segments)
 
 - On Omarchy 4.5, custom bars do not expose host service lookup. `BarWidget.qml` imports the plugin-local `Service.qml` singleton, registered explicitly in `qmldir`; the manifest registers only the bar widget.
 - Widgets synchronize settings before attaching and detach on destruction. The shared backend polls only while at least one widget is attached and monitoring is not paused. Removing the final widget cancels an in-flight fetch without changing the pause state.
-- A 15-second clock timer rechecks reading age between Share polls, including while paused, and moves the chart window with that clock.
+- A 15-second clock timer rechecks reading age between Share polls, including while paused, and moves the chart window with that clock. The chart's own "now" and hover use that same clock.
+- Each fetch is bound to a source generation. Changing `credentialsPath`, or the account identity in that file (username, password, region, application id, or account id), bumps the generation, clears the previous account's reading, history, and error, and discards a late result from the old generation. Saving the same path and the same account again does not clear. Pause still does not fetch; resume fetches the current source.
 - Share fetches go through `dexcom_fetch.py` (Python 3 stdlib only). Password stays in the credentials file — never on argv beyond the file path.
 - Credential and session-cache files use no-follow open checks (owner / mode / size); session cache is written via temp file + atomic replace under `~/.cache/omarchy-dexcom/`.
 - Dexcom's `SessionNotValid` and `SessionIdNotFound` responses invalidate the cached session. The fetcher logs in again and retries once, saving the replacement only after a successful read; unrelated server errors do not trigger reauthentication.

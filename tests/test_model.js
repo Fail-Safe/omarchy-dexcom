@@ -195,6 +195,59 @@ assertEq(context.readingState(now + 60, now), "live", "within-tolerance future i
 assertEq(context.readingState(now + 300, now), "live", "300s ahead is still inside tolerance")
 assertEq(context.ageSeconds(now + 3600, now), -1, "one hour ahead is unknown")
 assertEq(context.readingState(now + 3600, now), "unknown", "one hour ahead is unavailable")
+
+const sameAccount = JSON.stringify({
+  accountName: "caregiver@example.com",
+  password: "secret-password",
+  region: "us",
+})
+const sameAccountAgain = JSON.stringify({
+  username: "caregiver@example.com",
+  password: "secret-password",
+  region: "US",
+})
+assertEq(
+  context.sourceFingerprint(sameAccount),
+  context.sourceFingerprint(sameAccountAgain),
+  "same account re-saved is the same source"
+)
+assert(
+  context.sourceFingerprint(sameAccount) !== context.sourceFingerprint(JSON.stringify({
+    accountName: "caregiver@example.com",
+    password: "other-password",
+    region: "us",
+  })),
+  "password change is a new source"
+)
+assert(
+  context.sourceFingerprint(sameAccount) !== context.sourceFingerprint(JSON.stringify({
+    accountName: "caregiver@example.com",
+    password: "secret-password",
+    region: "ous",
+  })),
+  "region change is a new source"
+)
+assert(
+  context.sourceFingerprint(sameAccount) !== context.sourceFingerprint(JSON.stringify({
+    accountName: "other@example.com",
+    password: "secret-password",
+    region: "us",
+  })),
+  "username change is a new source"
+)
+assert(
+  context.sourceFingerprint(sameAccount) !== context.sourceFingerprint(JSON.stringify({
+    accountName: "caregiver@example.com",
+    password: "secret-password",
+    region: "us",
+    accountId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  })),
+  "account id change is a new source"
+)
+assert(
+  context.sourceFingerprint(sameAccount).indexOf("secret-password") < 0,
+  "fingerprint does not contain the password"
+)
 assertEq(context.readingBadgeText(108, "mg/dL", "→", context.readingState(now + 3600, now)), "--", "future badge")
 assertEq(context.readingState(now - 10, 0), "unknown", "a stopped clock is not fresh")
 assertEq(context.readingState(null, now), "unknown", "null epoch")

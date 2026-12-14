@@ -283,6 +283,38 @@ function finiteEpoch(value) {
   return epoch
 }
 
+// Identity of a Dexcom Share source. The password is hashed, not stored.
+// Same contents produce the same fingerprint; username, password, region,
+// application id, or account id changes produce a different one.
+function fnv1a(text) {
+  var hash = 2166136261
+  var value = String(text || "")
+  for (var i = 0; i < value.length; i++) {
+    hash ^= value.charCodeAt(i)
+    // 16777619 = 2^24 + 2^8 + 2^7 + 2^4 + 2^1, kept in uint32 without Math.imul.
+    hash = (hash + ((hash << 1) + (hash << 4) + (hash << 7) + (hash << 8) + (hash << 24))) >>> 0
+  }
+  return hash.toString(16)
+}
+
+function sourceFingerprint(rawText) {
+  var text = String(rawText || "")
+  var data
+  try {
+    data = JSON.parse(text)
+  } catch (e) {
+    return "invalid:" + fnv1a(text)
+  }
+  if (!data || Object.prototype.toString.call(data) !== "[object Object]")
+    return "invalid:" + fnv1a(text)
+  var account = String(data.accountName || data.username || "").trim()
+  var password = data.password == null ? "" : String(data.password)
+  var region = String(data.region || "us").trim().toLowerCase()
+  var applicationId = String(data.applicationId || "").trim()
+  var accountId = String(data.accountId || "").trim()
+  return fnv1a([account, password, region, applicationId, accountId].join("\0"))
+}
+
 
 function normalizeHistory(rawHistory) {
   var points = []

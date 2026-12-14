@@ -88,6 +88,8 @@ Dexcom Share sends a new reading about every 5 minutes. The newest one counts as
 
 The age is checked about every 15 seconds, so a reading can turn stale between refreshes.
 
+Changing the credentials file, or the account inside it (username, password, or region), clears the reading, chart, and error from the previous account. A fetch that was already running is dropped, so its result is not shown as the new account.
+
 ## Common settings
 
 There is no settings window yet. Change options with a short terminal command.
