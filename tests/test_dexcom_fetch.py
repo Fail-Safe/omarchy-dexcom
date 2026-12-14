@@ -96,6 +96,17 @@ class ParseStampTests(unittest.TestCase):
         self.assertEqual(age, -1)
         self.assertNotEqual(stamped, ahead)
 
+    def test_future_wt_does_not_hide_a_usable_st(self):
+        now = 1_700_000_000
+        ahead = now + 3600
+        recent = now - 90
+        with unittest.mock.patch.object(df.time, "time", return_value=now):
+            stamped, age = df.parse_stamp(
+                {"WT": f"Date({ahead * 1000})", "ST": f"Date({recent * 1000})"}
+            )
+        self.assertEqual(stamped, recent)
+        self.assertEqual(age, 90)
+
 
 class NormalizeEntryTests(unittest.TestCase):
     def test_normalizes_value_and_trend(self):
@@ -217,6 +228,23 @@ class NormalizeTests(unittest.TestCase):
         self.assertNotEqual(payload["epochSec"], now)
         self.assertEqual([point["mgdl"] for point in payload["history"]], [130, 140])
         self.assertEqual(payload["history"][1]["epochSec"], earlier)
+
+    def test_untimed_row_in_any_position_is_not_shown_as_live(self):
+        now = 1_700_000_000
+        recent = now - 120
+        with unittest.mock.patch.object(df.time, "time", return_value=now):
+            payload = df.normalize(
+                [
+                    {"Value": 140, "Trend": "Flat", "WT": f"Date({recent * 1000})"},
+                    {"Value": 180, "Trend": "SingleUp"},
+                ]
+            )
+        self.assertIsNone(payload["epochSec"])
+        self.assertEqual(payload["ageSec"], -1)
+        self.assertEqual(payload["mgdl"], 180)
+        self.assertEqual(payload["history"][0]["mgdl"], 140)
+        self.assertEqual(payload["history"][0]["epochSec"], recent)
+        self.assertNotEqual(payload["epochSec"], recent)
 
     def test_missing_points_exits(self):
         with unittest.mock.patch.object(df.sys.stdout, "write"):
@@ -423,6 +451,54 @@ class LoginTests(unittest.TestCase):
 
         with unittest.mock.patch.object(df, "http_json", side_effect=fake_http):
             self.assertEqual(df.login(creds), sid)
+
+    def test_login_error_redacts_password(self):
+        creds = {
+            "accountName": "caregiver@example.com",
+            "password": "secret-password",
+            "applicationId": df.APP_ID,
+            "base": df.HOSTS["us"],
+            "region": "us",
+        }
+
+        def fake_http(url, body, timeout=12.0, deadline_sec=20.0):
+            return None, "rejected secret-password for caregiver@example.com session aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+        output = io.StringIO()
+        with unittest.mock.patch.object(df, "http_json", side_effect=fake_http), \
+                unittest.mock.patch.object(df.sys, "stdout", output):
+            with self.assertRaises(SystemExit) as raised:
+                df.login(creds)
+        self.assertEqual(raised.exception.code, 1)
+        payload = json.loads(output.getvalue())
+        self.assertNotIn("secret-password", payload["error"])
+        self.assertNotIn("caregiver@example.com", payload["error"])
+        self.assertNotIn("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", payload["error"])
+        self.assertIn("Login failed", payload["error"])
+
+
+class TransportTests(unittest.TestCase):
+    def test_http_url_is_refused_without_connecting(self):
+        data, error = df.http_json("http://share2.dexcom.com/ShareWebServices", {})
+        self.assertIsNone(data)
+        self.assertEqual(error, "Refusing non-HTTPS URL")
+
+    def test_redirect_off_https_is_refused(self):
+        handler = df._HttpsOnlyRedirectHandler()
+        request = df.urllib.request.Request("https://share2.dexcom.com/login")
+        redirected = handler.redirect_request(
+            request, None, 302, "Found", {}, "http://evil.example/collect"
+        )
+        self.assertIsNone(redirected)
+
+    def test_https_redirect_is_allowed(self):
+        handler = df._HttpsOnlyRedirectHandler()
+        request = df.urllib.request.Request("https://share2.dexcom.com/login")
+        redirected = handler.redirect_request(
+            request, None, 302, "Found", {}, "https://share2.dexcom.com/next"
+        )
+        self.assertIsNotNone(redirected)
+        self.assertTrue(redirected.full_url.startswith("https://"))
 
 
 if __name__ == "__main__":

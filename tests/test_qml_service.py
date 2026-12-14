@@ -422,6 +422,202 @@ print(json.dumps(payload))
             self.assertNotIn("DEXCOM_FRESHNESS_FAILED", output)
             self.assertEqual(json.loads(counts.read_text())["started"], 3)
 
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_source_change_discards_late_results(self):
+        qml = r'''import QtQuick
+import Quickshell
+import Quickshell.Io
+import PLUGIN as Dexcom
+ShellRoot {
+    id: root
+    readonly property var service: Dexcom.Service
+    readonly property string pathA: PATHA
+    readonly property string pathB: PATHB
+    readonly property string pathC: PATHC
+    readonly property string pathD: PATHD
+    readonly property string pathE: PATHE
+    readonly property string pathF: PATHF
+    property var widget: null
+    property int stage: 0
+    property int ticks: 0
+    property int mark: 0
+    property bool leakedStamp: false
+    property bool leakedError: false
+    property string forbiddenStamp: ""
+    FileView { id: counts; path: COUNTS; blockAllReads: true }
+    Component {
+        id: consumer
+        QtObject {
+            readonly property var service: Dexcom.Service
+            Component.onCompleted: service.attachWidget()
+            Component.onDestruction: if (service) service.detachWidget()
+        }
+    }
+    function verify(condition, message) {
+        if (!condition) throw new Error("stage " + stage + ": " + message)
+    }
+    function started() {
+        counts.reload()
+        return JSON.parse(counts.text()).started
+    }
+    function usePath(path) {
+        service.settings = {glucoseUnit: "mg/dL", refreshIntervalSec: 600, credentialsPath: path}
+    }
+    Component.onCompleted: {
+        usePath(pathA)
+        widget = consumer.createObject(root)
+    }
+    Timer {
+        interval: 50; repeat: true; running: true
+        onTriggered: {
+            root.ticks++
+            try {
+                verify(ticks < 500, "transition timed out")
+                if (root.forbiddenStamp !== "" && service.stampedAt === root.forbiddenStamp)
+                    root.leakedStamp = true
+                if (service.lastError.indexOf("old-account-error") >= 0)
+                    root.leakedError = true
+                switch (stage) {
+                case 0:
+                    if (service.checking || service.stampedAt !== pathA) return
+                    verify(service.mgdl === 120 && service.history.length === 1, "initial reading")
+                    service.refresh()
+                    stage++; ticks = 0; break
+                case 1:
+                    if (!(started() >= 2 && service.checking)) return
+                    forbiddenStamp = pathA
+                    leakedStamp = false
+                    usePath(pathB)
+                    verify(service.mgdl === -1 && service.epochSec === -1, "old reading not cleared")
+                    verify(service.history.length === 0 && service.stampedAt === "", "old chart not cleared")
+                    verify(service.lastError === "" && service.badgeText === "--", "old badge not cleared")
+                    stage++; ticks = 0; break
+                case 2:
+                    if (service.checking || service.stampedAt !== pathB) return
+                    verify(!leakedStamp, "late result from the old source was applied")
+                    verify(service.history.length === 1 && service.mgdl === 120, "new source reading")
+                    verify(service.lastError === "", "stale error on new source")
+                    usePath(pathE)
+                    stage++; ticks = 0; break
+                case 3:
+                    if (!(service.checking && service.trackedPath === pathE)) return
+                    forbiddenStamp = pathE
+                    leakedStamp = false
+                    leakedError = false
+                    usePath(pathC)
+                    verify(service.mgdl === -1 && service.history.length === 0, "error source not cleared")
+                    verify(service.lastError === "", "error source left an error")
+                    stage++; ticks = 0; break
+                case 4:
+                    if (service.checking || service.stampedAt !== pathC) return
+                    verify(!leakedStamp, "late stamp from the error source was applied")
+                    verify(!leakedError, "late error from the old source was applied")
+                    verify(service.lastError === "" && service.history.length === 1, "new source after error")
+                    mark = started()
+                    usePath(pathC)
+                    stage++; ticks = 0; break
+                case 5:
+                    if (ticks < 8) return
+                    verify(started() === mark, "re-saving the same path fetched again")
+                    verify(service.stampedAt === pathC && service.mgdl === 120, "re-save wiped the reading")
+                    service.setPaused(true)
+                    mark = started()
+                    usePath(pathD)
+                    verify(service.paused && service.mgdl === -1 && service.history.length === 0,
+                        "paused source change kept the old account")
+                    stage++; ticks = 0; break
+                case 6:
+                    if (ticks < 8) return
+                    verify(started() === mark, "paused source change fetched")
+                    verify(service.stampedAt === "" && service.lastError === "", "paused change applied a result")
+                    service.setPaused(false)
+                    stage++; ticks = 0; break
+                case 7:
+                    if (service.checking || service.stampedAt !== pathD) return
+                    verify(service.history.length === 1, "resume did not load the new source")
+                    service.refresh()
+                    stage++; ticks = 0; break
+                case 8:
+                    if (!service.checking) return
+                    usePath(pathE)
+                    usePath(pathF)
+                    verify(service.mgdl === -1 && service.history.length === 0, "rapid edit kept old data")
+                    stage++; ticks = 0; break
+                case 9:
+                    if (service.checking || service.stampedAt !== pathF) return
+                    verify(service.lastError.indexOf("old-account-error") < 0, "rapid edit kept the old error")
+                    verify(service.history.length === 1 && service.mgdl === 120, "rapid edit final source")
+                    console.warn("DEXCOM_SOURCE_PASSED")
+                    stop(); Qt.quit()
+                }
+            } catch (error) {
+                console.error("DEXCOM_SOURCE_FAILED: " + error)
+                stop(); Qt.quit()
+            }
+        }
+    }
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="dexcom-source-") as tmp:
+            directory = Path(tmp)
+            counts = directory / "counts.json"
+            counts.write_text(json.dumps({"started": 0}))
+            paths = {}
+            for name in ("a", "b", "c", "d", "e", "f"):
+                account = "error-source" if name == "e" else f"account-{name}@example.com"
+                path = directory / f"{account}.json"
+                path.write_text(json.dumps({
+                    "accountName": account,
+                    "password": f"secret-{name}-password",
+                    "region": "us",
+                }))
+                paths[name] = path
+            bin_dir = directory / "bin"
+            bin_dir.mkdir()
+            helper = bin_dir / "python3"
+            helper.write_text("#!" + sys.executable + "\n" + r'''import json, os, sys, time
+from pathlib import Path
+path = Path(os.environ["DEXCOM_TEST_COUNTS"])
+counts = json.loads(path.read_text())
+counts["started"] += 1
+args = sys.argv
+creds = args[args.index("--credentials") + 1] if "--credentials" in args else ""
+counts["lastCreds"] = creds
+pending = path.with_suffix(".tmp")
+pending.write_text(json.dumps(counts))
+pending.replace(path)
+time.sleep(0.35)
+now = int(time.time())
+if "error-source" in creds:
+    print(json.dumps({"ok": False, "error": "old-account-error"}))
+else:
+    print(json.dumps({"ok": True, "mgdl": 120, "trend": "Flat", "ageSec": 0,
+        "epochSec": now, "stampedAt": creds, "history": [
+            {"epochSec": now, "mgdl": 120, "trend": "Flat", "ageSec": 0}]}))
+''')
+            helper.chmod(0o700)
+            config = directory / "shell.qml"
+            config.write_text(
+                qml.replace("PLUGIN", json.dumps(ROOT.as_uri()))
+                .replace("COUNTS", json.dumps(str(counts)))
+                .replace("PATHA", json.dumps(str(paths["a"])))
+                .replace("PATHB", json.dumps(str(paths["b"])))
+                .replace("PATHC", json.dumps(str(paths["c"])))
+                .replace("PATHD", json.dumps(str(paths["d"])))
+                .replace("PATHE", json.dumps(str(paths["e"])))
+                .replace("PATHF", json.dumps(str(paths["f"])))
+            )
+            env = {**os.environ, "QT_QPA_PLATFORM": "offscreen",
+                   "QT_QUICK_BACKEND": "software", "QT_QPA_PLATFORMTHEME": "",
+                   "WLR_BACKENDS": "headless",
+                   "XDG_RUNTIME_DIR": tmp, "XDG_CACHE_HOME": tmp,
+                   "XDG_STATE_HOME": tmp, "DEXCOM_TEST_COUNTS": str(counts),
+                   "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", "")}
+            try:
+                result = subprocess.run([shutil.which("qs"), "-p", str(config)],
+                                        capture_output=True, text=True, timeout=45, env=env)
+            except subprocess.TimeoutExpired as exc:
+                self.fail(f"Quickshell timed out: {exc.stdout!r} {exc.stderr!r}")
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("DEXCOM_SOURCE_PASSED", output)
+            self.assertNotIn("DEXCOM_SOURCE_FAILED", output)

@@ -25,9 +25,9 @@ HOSTS = {
 }
 USER_AGENT = "Dexcom Share/3.0.2.11"
 NULL_SESSION = "00000000-0000-0000-0000-000000000000"
-SESSION_RE = re.compile(
-    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-)
+_UUID_TEXT = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+SESSION_RE = re.compile(rf"^{_UUID_TEXT}$")
+UUID_IN_TEXT_RE = re.compile(_UUID_TEXT)
 PLACEHOLDER_ACCOUNTS = {
     "your-dexcom-share-username",
     "your-username",
@@ -52,6 +52,27 @@ READ_CHUNK_BYTES = 8192
 # A Share clock a few minutes ahead of this machine is skew, not a future
 # reading. Further ahead is not a usable timestamp.
 FUTURE_TOLERANCE_SEC = 300
+
+
+def _redact(message: str, *secrets: str) -> str:
+    """Strip credential material and session ids from a user-visible error."""
+    redacted = message
+    for secret in secrets:
+        if isinstance(secret, str) and len(secret) >= 8 and secret in redacted:
+            redacted = redacted.replace(secret, "****")
+    return UUID_IN_TEXT_RE.sub("****", redacted)
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects off HTTPS so a Share POST body cannot follow to cleartext."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not str(newurl).startswith("https://"):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+urllib.request.install_opener(urllib.request.build_opener(_HttpsOnlyRedirectHandler))
 
 
 def emit(payload: dict, code: int = 0) -> NoReturn:
@@ -229,6 +250,8 @@ def http_json(
             "User-Agent": USER_AGENT,
         },
     )
+    if not url.startswith("https://"):
+        return None, "Refusing non-HTTPS URL"
     deadline = time.monotonic() + max(0.1, float(deadline_sec))
     try:
         with _wall_clock_deadline(max(0.1, float(deadline_sec))):
@@ -283,7 +306,17 @@ def login(creds: dict) -> str:
     }
     data, error = http_json(url, body)
     if error:
-        emit({"ok": False, "error": f"Login failed: {error}"}, 1)
+        emit(
+            {
+                "ok": False,
+                "error": _redact(
+                    f"Login failed: {error}",
+                    creds.get("password", ""),
+                    creds.get("accountName", ""),
+                ),
+            },
+            1,
+        )
     session_id = data if isinstance(data, str) else None
     if not valid_session(session_id):
         emit(
@@ -362,7 +395,8 @@ def parse_stamp(entry: dict) -> tuple[int | None, int]:
     with an optional numeric zone suffix; the milliseconds are already a UTC
     epoch, so the suffix is not applied again. A missing or unparseable stamp
     returns ``(None, -1)``. The current time is never substituted. A stamp more
-    than ``FUTURE_TOLERANCE_SEC`` ahead of this machine is also unusable.
+    than ``FUTURE_TOLERANCE_SEC`` ahead of this machine is skipped so a later
+    field can still supply a usable time.
     """
     now = int(time.time())
     for key in ("WT", "ST", "DT"):
@@ -375,8 +409,9 @@ def parse_stamp(entry: dict) -> tuple[int | None, int]:
         stamped = int(match.group(1)) // 1000
         if stamped <= 0:
             continue
+        # A future WT must not hide a usable ST or DT.
         if stamped - now > FUTURE_TOLERANCE_SEC:
-            return None, -1
+            continue
         return stamped, max(0, now - stamped)
     return None, -1
 
@@ -418,16 +453,18 @@ def normalize(entries: list) -> dict:
             points.append(point)
     if not points:
         emit({"ok": False, "error": "Glucose value missing"}, 1)
-    # Dexcom returns newest-first. Stamped rows are sorted ascending for the
-    # chart. An untimed first row is the value we cannot age: keep the older
-    # stamped rows as history instead of promoting one of them to a live reading.
+    # Stamped rows are sorted by time for the chart, independent of Share's
+    # row order. Any untimed row might be newer than the newest stamp, and
+    # without a clock we cannot tell, so the live value stays unknown and the
+    # stamped rows are kept only as history.
     stamped_points = [point for point in points if point["epochSec"] is not None]
+    unstamped_points = [point for point in points if point["epochSec"] is None]
     stamped_points.sort(key=lambda item: item["epochSec"])
-    if points[0]["epochSec"] is None:
+    if unstamped_points:
         return {
             "ok": True,
-            "mgdl": points[0]["mgdl"],
-            "trend": points[0]["trend"],
+            "mgdl": unstamped_points[0]["mgdl"],
+            "trend": unstamped_points[0]["trend"],
             "stampedAt": "",
             "ageSec": -1,
             "epochSec": None,
@@ -516,7 +553,17 @@ def main() -> None:
         session_id = login(creds)
         entries, error = read_glucose(creds, session_id, minutes=minutes, max_count=max_count)
     if error or not isinstance(entries, list):
-        emit({"ok": False, "error": f"Glucose fetch failed: {error or 'No glucose data'}"}, 1)
+        emit(
+            {
+                "ok": False,
+                "error": _redact(
+                    f"Glucose fetch failed: {error or 'No glucose data'}",
+                    creds.get("password", ""),
+                    creds.get("accountName", ""),
+                ),
+            },
+            1,
+        )
 
     save_cached_session(cache_path, creds, session_id)
     emit(normalize(entries), 0)

@@ -71,6 +71,10 @@ BarWidget {
   function closeForPopoutSwitch() { close() }
   readonly property bool popoutSwitchClosing: false
 
+  function chartNow() {
+    return clockSec > 0 ? clockSec : Math.floor(Date.now() / 1000)
+  }
+
   function paintChart(canvas) {
     var ctx = canvas.getContext("2d")
     if (!ctx) return
@@ -90,7 +94,7 @@ BarWidget {
     var bounds = DexcomModel.chartBounds(points, root.lowMgdl, root.highMgdl)
     var yMin = bounds.min
     var yMax = bounds.max
-    var nowSec = Math.floor(Date.now() / 1000)
+    var nowSec = root.chartNow()
     var xMin = nowSec - root.chartHours * 3600
     var xMax = nowSec
     var dim = "#9ca3af"
@@ -433,7 +437,7 @@ BarWidget {
                 var padR = 10
                 var plotW = Math.max(1, chartCanvas.width - padL - padR)
                 var idx = DexcomModel.nearestPointIndex(
-                  root.chartPoints, mx, padL, plotW, root.chartHours, Math.floor(Date.now() / 1000)
+                  root.chartPoints, mx, padL, plotW, root.chartHours, root.chartNow()
                 )
                 if (root.hoverIndex !== idx) {
                   root.hoverIndex = idx

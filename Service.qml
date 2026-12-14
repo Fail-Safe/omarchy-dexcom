@@ -27,6 +27,15 @@ Singleton {
   property bool canceling: false
   property bool timedOut: false
   property int fetchWatchdogMs: 240000
+  // Bumped when the Dexcom account/source changes. A fetch records the
+  // generation it started in and its result is applied only if that is still
+  // current, including a late success, error, or partial buffer.
+  property int sourceGeneration: 1
+  property int fetchGeneration: 0
+  property bool restartAfterExit: false
+  property bool sourceReady: false
+  property string trackedPath: ""
+  property string sourceFingerprint: ""
 
   readonly property string pluginDir: Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "").replace(/\/$/, "")
   readonly property string fetchScript: pluginDir + "/dexcom_fetch.py"
@@ -53,9 +62,7 @@ Singleton {
   readonly property var chartPoints: DexcomModel.historyForHours(history, chartHours, clockSec)
   readonly property var chartStats: DexcomModel.historyStats(chartPoints)
 
-  onCredentialsPathChanged: {
-    if (!paused) Qt.callLater(root.refresh)
-  }
+  onCredentialsPathChanged: root.credentialsPathChanged()
 
   onAttachedWidgetsChanged: {
     if (attachedWidgets === 0) stopFetch()
@@ -90,6 +97,66 @@ Singleton {
     clockSec = Math.floor(Date.now() / 1000)
   }
 
+  function clearDisplayedReading() {
+    mgdl = -1
+    trend = "None"
+    arrow = ""
+    epochSec = -1
+    stampedAt = ""
+    history = []
+    lastError = ""
+  }
+
+  function credentialsPathChanged() {
+    var path = credentialsPath
+    if (path === trackedPath) return
+    var firstPath = trackedPath === ""
+    trackedPath = path
+    if (firstPath) return
+    // Drop the previous account immediately. The file load that follows
+    // adopts the new fingerprint without clearing a second time.
+    sourceReady = false
+    sourceFingerprint = ""
+    sourceGeneration++
+    clearDisplayedReading()
+    abandonForRestart()
+  }
+
+  function noteCredentialsBody(path, fingerprint) {
+    if (path !== credentialsPath) return
+    if (sourceReady && trackedPath === path && sourceFingerprint === fingerprint) return
+    var firstBody = !sourceReady
+    if (trackedPath === "") trackedPath = path
+    sourceFingerprint = fingerprint
+    sourceReady = true
+    if (firstBody) return
+    sourceGeneration++
+    clearDisplayedReading()
+    abandonForRestart()
+  }
+
+  function abandonForRestart() {
+    restartAfterExit = attachedWidgets > 0 && !paused
+    if (fetchProcess.running) {
+      if (!canceling) {
+        canceling = true
+        fetchWatchdog.stop()
+        fetchProcess.running = false
+      }
+      return
+    }
+    if (checking) return
+    restartAfterExit = false
+    if (attachedWidgets > 0 && !paused) refresh()
+  }
+
+  function settleStaleFetch() {
+    var shouldRestart = restartAfterExit && attachedWidgets > 0 && !paused
+    restartAfterExit = false
+    checking = false
+    if (shouldRestart) Qt.callLater(root.refresh)
+  }
+
   Component.onCompleted: touchClock()
 
   function setChartHours(hours) {
@@ -100,11 +167,14 @@ Singleton {
   }
 
   function refresh() {
-    if (checking || paused || attachedWidgets === 0) return
+    if (checking || paused || attachedWidgets === 0 || fetchProcess.running) return
     checking = true
     lastError = ""
     outputBuffer = ""
     errorBuffer = ""
+    canceling = false
+    restartAfterExit = false
+    fetchGeneration = sourceGeneration
     fetchProcess.command = [
       "python3", fetchScript,
       "--credentials", credentialsPath,
@@ -161,12 +231,16 @@ Singleton {
     }
     onExited: function(exitCode) {
       fetchWatchdog.stop()
+      var generation = root.fetchGeneration
       var timedOut = root.timedOut
       root.timedOut = false
-      if (root.canceling) {
-        root.canceling = false
-        root.checking = false
-        if (root.attachedWidgets > 0 && !root.paused) Qt.callLater(root.refresh)
+      var canceled = root.canceling
+      root.canceling = false
+      // A result from an older account, or a fetch we canceled, must not
+      // replace the cleared state or a newer account's reading. That includes
+      // errors and anything still sitting in the output buffers.
+      if (canceled || generation !== root.sourceGeneration) {
+        root.settleStaleFetch()
         return
       }
       root.checking = false
@@ -187,12 +261,8 @@ Singleton {
         root.history = result.history || []
         root.lastError = ""
       } else {
-        root.mgdl = -1
-        root.trend = "None"
-        root.arrow = ""
-        root.epochSec = -1
-        root.stampedAt = ""
-        root.history = []
+        // A failed fetch for the current source still clears history.
+        root.clearDisplayedReading()
         root.lastError = result.error || (root.errorBuffer !== "" ? root.errorBuffer : ("exit " + exitCode))
       }
     }
@@ -201,18 +271,17 @@ Singleton {
     onRunningChanged: {
       if (running || !root.checking) return
       fetchWatchdog.stop()
+      var generation = root.fetchGeneration
       var canceled = root.canceling
-      root.checking = false
       root.canceling = false
-      if (canceled) return
+      root.checking = false
+      if (canceled || generation !== root.sourceGeneration) {
+        root.settleStaleFetch()
+        return
+      }
       // A failed launch produced no new reading; do not keep presenting the
       // previous value and its now-frozen age as current in the bar/panel.
-      root.mgdl = -1
-      root.trend = "None"
-      root.arrow = ""
-      root.epochSec = -1
-      root.stampedAt = ""
-      root.history = []
+      root.clearDisplayedReading()
       if (root.lastError === "")
         root.lastError = root.errorBuffer !== "" ? root.errorBuffer : "fetch process failed to start"
     }
@@ -246,6 +315,18 @@ Singleton {
     running: root.attachedWidgets > 0
     triggeredOnStart: true
     onTriggered: root.touchClock()
+  }
+
+  FileView {
+    id: credentialsFile
+    path: root.credentialsPath
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.noteCredentialsBody(credentialsFile.path, DexcomModel.sourceFingerprint(credentialsFile.text()))
+    onLoadFailed: function(error) {
+      root.noteCredentialsBody(credentialsFile.path, "missing")
+    }
+    onFileChanged: reload()
   }
 
   IpcHandler {
