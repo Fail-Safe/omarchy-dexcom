@@ -62,7 +62,7 @@ Singleton {
   readonly property var chartPoints: DexcomModel.historyForHours(history, chartHours, clockSec)
   readonly property var chartStats: DexcomModel.historyStats(chartPoints)
 
-  onCredentialsPathChanged: root.credentialsPathChanged()
+  onCredentialsPathChanged: root.handleCredentialsPathChange()
 
   onAttachedWidgetsChanged: {
     if (attachedWidgets === 0) stopFetch()
@@ -107,7 +107,7 @@ Singleton {
     lastError = ""
   }
 
-  function credentialsPathChanged() {
+  function handleCredentialsPathChange() {
     var path = credentialsPath
     if (path === trackedPath) return
     var firstPath = trackedPath === ""
