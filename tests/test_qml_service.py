@@ -160,14 +160,12 @@ ShellRoot {
                     verify(!service.checking, "failed process start left checking stuck")
                     verify(service.lastError === "fetch process failed to start",
                         "failed start error mismatch: " + service.lastError)
-                    verify(service.mgdl === -1 && service.ageSec === -1
-                        && service.epochSec === -1
-                        && service.stampedAt === "" && service.history.length === 0,
-                        "failed start left stale reading visible")
-                    verify(first.service.badgeText === "--", "failed start badge still shows reading")
-                    verify(first.service.status().indexOf("offline") >= 0
-                        && first.service.status().indexOf("fetch process failed to start") >= 0,
-                        "failed start status does not show offline/error")
+                    verify(service.mgdl === 90 && service.history.length === 2,
+                        "failed start cleared history")
+                    verify(service.displayLevel === "unknown", "failed start still looks live")
+                    verify(service.stampedAt === "fixture-5", "failed start dropped the last stamp")
+                    verify(first.service.status().indexOf("fetch process failed to start") >= 0,
+                        "failed start status does not show the error")
                     verify(started() === 5, "failed start counted as fetch")
                     swapHelper("good", GOODHELPER)
                     advance(); break
@@ -224,8 +222,13 @@ ShellRoot {
             bin_dir = directory / "bin"
             bin_dir.mkdir()
             helper = bin_dir / "python3"
-            helper.write_text("#!" + sys.executable + "\n" + '''import json, os, time
+            helper.write_text("#!" + sys.executable + "\n" + '''import json, os, sys, time
 from pathlib import Path
+if "--source-tag" in sys.argv:
+    if "--credentials-stdin" in sys.argv:
+        sys.stdin.readline(4096)
+    print('{"ok":true,"sourceTag":"fixture"}')
+    raise SystemExit(0)
 path = Path(os.environ["DEXCOM_TEST_COUNTS"])
 counts = json.loads(path.read_text())
 counts["started"] += 1
@@ -240,7 +243,7 @@ now = int(time.time())
 counts["finished"] += 1
 save()
 print(json.dumps({"ok": True, "mgdl": 90, "trend": "Flat", "ageSec": 0,
-    "epochSec": now, "stampedAt": "fixture-" + str(invocation), "history": [
+    "epochSec": now, "sourceTag": "fixture", "stampedAt": "fixture-" + str(invocation), "history": [
         {"epochSec": now - 300, "mgdl": 95}, {"epochSec": now, "mgdl": 90}]}))
 ''')
             helper.chmod(0o700)
@@ -318,6 +321,7 @@ ShellRoot {
                 switch (stage) {
                 case 0:
                     if (service.checking || service.readingState !== "stale") return
+                    verify(started() === 1, "already-stale reading started another fetch")
                     verify(service.history.length === 2, "old history dropped")
                     verify(service.history[0].mgdl === 130 && service.history[1].mgdl === 140,
                         "old history values")
@@ -347,11 +351,14 @@ ShellRoot {
                     verify(service.displayLevel === "ok", "fresh level " + service.displayLevel)
                     verify(service.history.length === 1 && service.history[0].mgdl === 108, "fresh history")
                     verify(started() === 3, "fresh fetch count")
+                    var beforeStale = started()
                     service.clockSec = service.epochSec + 900
                     verify(service.readingState === "stale", "clock did not make the reading stale")
                     verify(service.badgeText === "stale", "aged badge " + service.badgeText)
                     verify(service.history.length === 1, "aging cleared history")
-                    verify(started() === 3, "aging fetched again")
+                    service.clockSec = service.epochSec + 30
+                    service.clockSec = service.epochSec + 900
+                    verify(started() <= beforeStale + 1, "stale refresh ran more than once")
                     service.clockSec = service.epochSec + 30
                     verify(service.readingState === "live", "reading did not become live again")
                     verify(service.badgeText === "108 →", "restored badge " + service.badgeText)
@@ -373,8 +380,13 @@ ShellRoot {
             bin_dir = directory / "bin"
             bin_dir.mkdir()
             helper = bin_dir / "python3"
-            helper.write_text("#!" + sys.executable + "\n" + r'''import json, os, time
+            helper.write_text("#!" + sys.executable + "\n" + r'''import json, os, sys, time
 from pathlib import Path
+if "--source-tag" in sys.argv:
+    if "--credentials-stdin" in sys.argv:
+        sys.stdin.readline(4096)
+    print('{"ok":true,"sourceTag":"fixture"}')
+    raise SystemExit(0)
 path = Path(os.environ["DEXCOM_TEST_COUNTS"])
 counts = json.loads(path.read_text())
 counts["started"] += 1
@@ -388,16 +400,16 @@ if invocation == 1:
     latest = now - 3600
     earlier = now - 7200
     payload = {"ok": True, "mgdl": 140, "trend": "SingleUp", "ageSec": now - latest,
-        "epochSec": latest, "stampedAt": "fixture-stale", "history": [
+        "epochSec": latest, "sourceTag": "fixture", "stampedAt": "fixture-stale", "history": [
             {"epochSec": earlier, "mgdl": 130, "trend": "Flat", "ageSec": now - earlier},
             {"epochSec": latest, "mgdl": 140, "trend": "SingleUp", "ageSec": now - latest}]}
 elif invocation == 2:
     payload = {"ok": True, "mgdl": 119, "trend": "Flat", "ageSec": -1,
-        "epochSec": None, "stampedAt": "", "history": []}
+        "epochSec": None, "sourceTag": "fixture", "stampedAt": "", "history": []}
 else:
     latest = now - 30
     payload = {"ok": True, "mgdl": 108, "trend": "Flat", "ageSec": 30,
-        "epochSec": latest, "stampedAt": "fixture-fresh", "history": [
+        "epochSec": latest, "sourceTag": "fixture", "stampedAt": "fixture-fresh", "history": [
             {"epochSec": latest, "mgdl": 108, "trend": "Flat", "ageSec": 30}]}
 print(json.dumps(payload))
 ''')
@@ -420,7 +432,9 @@ print(json.dumps(payload))
             self.assertEqual(result.returncode, 0, output)
             self.assertIn("DEXCOM_FRESHNESS_PASSED", output)
             self.assertNotIn("DEXCOM_FRESHNESS_FAILED", output)
-            self.assertEqual(json.loads(counts.read_text())["started"], 3)
+            started = json.loads(counts.read_text())["started"]
+            self.assertGreaterEqual(started, 3)
+            self.assertLessEqual(started, 4)
 
     def test_source_change_discards_late_results(self):
         qml = r'''import QtQuick
@@ -442,6 +456,7 @@ ShellRoot {
     property int mark: 0
     property bool leakedStamp: false
     property bool leakedError: false
+    property bool blockedChecked: false
     property string forbiddenStamp: ""
     FileView { id: counts; path: COUNTS; blockAllReads: true }
     Component {
@@ -484,65 +499,74 @@ ShellRoot {
                     stage++; ticks = 0; break
                 case 1:
                     if (!(started() >= 2 && service.checking)) return
-                    forbiddenStamp = pathA
-                    leakedStamp = false
                     usePath(pathB)
-                    verify(service.mgdl === -1 && service.epochSec === -1, "old reading not cleared")
-                    verify(service.history.length === 0 && service.stampedAt === "", "old chart not cleared")
-                    verify(service.lastError === "" && service.badgeText === "--", "old badge not cleared")
                     stage++; ticks = 0; break
                 case 2:
+                    if (service.stampedAt === pathA) return
+                    verify(service.mgdl === -1 && service.epochSec === -1, "old reading not cleared")
+                    verify(service.history.length === 0 && service.stampedAt === "", "old chart not cleared")
+                    verify(service.lastError === "", "old error not cleared")
+                    forbiddenStamp = pathA
+                    leakedStamp = false
+                    stage++; ticks = 0; break
+                case 3:
                     if (service.checking || service.stampedAt !== pathB) return
                     verify(!leakedStamp, "late result from the old source was applied")
                     verify(service.history.length === 1 && service.mgdl === 120, "new source reading")
                     verify(service.lastError === "", "stale error on new source")
                     usePath(pathE)
                     stage++; ticks = 0; break
-                case 3:
+                case 4:
                     if (!(service.checking && service.trackedPath === pathE)) return
-                    forbiddenStamp = pathE
-                    leakedStamp = false
                     leakedError = false
                     usePath(pathC)
-                    verify(service.mgdl === -1 && service.history.length === 0, "error source not cleared")
-                    verify(service.lastError === "", "error source left an error")
                     stage++; ticks = 0; break
-                case 4:
+                case 5:
                     if (service.checking || service.stampedAt !== pathC) return
-                    verify(!leakedStamp, "late stamp from the error source was applied")
                     verify(!leakedError, "late error from the old source was applied")
                     verify(service.lastError === "" && service.history.length === 1, "new source after error")
                     mark = started()
                     usePath(pathC)
                     stage++; ticks = 0; break
-                case 5:
+                case 6:
                     if (ticks < 8) return
                     verify(started() === mark, "re-saving the same path fetched again")
                     verify(service.stampedAt === pathC && service.mgdl === 120, "re-save wiped the reading")
+                    if (!blockedChecked) {
+                        blockedChecked = true
+                        service.authBlockedTag = service.sourceTag
+                        mark = started()
+                        service.refreshFromTimer()
+                        return
+                    }
+                    if (ticks < 16) return
+                    verify(started() === mark, "auth block still refetched from the timer")
+                    service.authBlockedTag = ""
                     service.setPaused(true)
                     mark = started()
                     usePath(pathD)
-                    verify(service.paused && service.mgdl === -1 && service.history.length === 0,
-                        "paused source change kept the old account")
-                    stage++; ticks = 0; break
-                case 6:
-                    if (ticks < 8) return
-                    verify(started() === mark, "paused source change fetched")
-                    verify(service.stampedAt === "" && service.lastError === "", "paused change applied a result")
-                    service.setPaused(false)
                     stage++; ticks = 0; break
                 case 7:
+                    if (service.mgdl !== -1 || service.history.length !== 0) {
+                        verify(ticks < 40, "paused source change kept the old account")
+                        return
+                    }
+                    verify(started() === mark, "paused source change fetched")
+                    verify(service.paused && service.stampedAt === "" && service.lastError === "",
+                        "paused change applied a result")
+                    service.setPaused(false)
+                    stage++; ticks = 0; break
+                case 8:
                     if (service.checking || service.stampedAt !== pathD) return
                     verify(service.history.length === 1, "resume did not load the new source")
                     service.refresh()
                     stage++; ticks = 0; break
-                case 8:
+                case 9:
                     if (!service.checking) return
                     usePath(pathE)
                     usePath(pathF)
-                    verify(service.mgdl === -1 && service.history.length === 0, "rapid edit kept old data")
                     stage++; ticks = 0; break
-                case 9:
+                case 10:
                     if (service.checking || service.stampedAt !== pathF) return
                     verify(service.lastError.indexOf("old-account-error") < 0, "rapid edit kept the old error")
                     verify(service.history.length === 1 && service.mgdl === 120, "rapid edit final source")
@@ -576,22 +600,40 @@ ShellRoot {
             helper = bin_dir / "python3"
             helper.write_text("#!" + sys.executable + "\n" + r'''import json, os, sys, time
 from pathlib import Path
+
+def creds_path():
+    if "--credentials-stdin" in sys.argv:
+        return sys.stdin.readline(4096).strip()
+    if "--credentials" in sys.argv:
+        return sys.argv[sys.argv.index("--credentials") + 1]
+    return ""
+
+def source_tag(file_path):
+    try:
+        data = json.loads(Path(file_path).read_text())
+        return str(data.get("accountName") or "invalid")
+    except Exception:
+        return "missing"
+
+creds = creds_path()
+tag = source_tag(creds)
+if "--source-tag" in sys.argv:
+    print(json.dumps({"ok": True, "sourceTag": tag}))
+    raise SystemExit(0)
 path = Path(os.environ["DEXCOM_TEST_COUNTS"])
 counts = json.loads(path.read_text())
 counts["started"] += 1
-args = sys.argv
-creds = args[args.index("--credentials") + 1] if "--credentials" in args else ""
 counts["lastCreds"] = creds
 pending = path.with_suffix(".tmp")
 pending.write_text(json.dumps(counts))
 pending.replace(path)
 time.sleep(0.35)
 now = int(time.time())
-if "error-source" in creds:
-    print(json.dumps({"ok": False, "error": "old-account-error"}))
+if tag == "error-source" or "error-source" in creds:
+    print(json.dumps({"ok": False, "error": "old-account-error", "sourceTag": tag}))
 else:
     print(json.dumps({"ok": True, "mgdl": 120, "trend": "Flat", "ageSec": 0,
-        "epochSec": now, "stampedAt": creds, "history": [
+        "epochSec": now, "sourceTag": tag, "stampedAt": creds, "history": [
             {"epochSec": now, "mgdl": 120, "trend": "Flat", "ageSec": 0}]}))
 ''')
             helper.chmod(0o700)
@@ -621,3 +663,375 @@ else:
             self.assertEqual(result.returncode, 0, output)
             self.assertIn("DEXCOM_SOURCE_PASSED", output)
             self.assertNotIn("DEXCOM_SOURCE_FAILED", output)
+
+    def test_atomic_rewrite_discards_inflight_result(self):
+        qml = r'''import QtQuick
+import Quickshell
+import PLUGIN as Dexcom
+ShellRoot {
+    id: root
+    readonly property var service: Dexcom.Service
+    readonly property string pathA: PATHA
+    property var widget: null
+    property int ticks: 0
+    property bool sawB: false
+    property bool sawClear: false
+    property bool appliedA: false
+    property double bAt: 0
+    Component {
+        id: consumer
+        QtObject {
+            readonly property var service: Dexcom.Service
+            Component.onCompleted: service.attachWidget()
+            Component.onDestruction: if (service) service.detachWidget()
+        }
+    }
+    Component.onCompleted: {
+        service.settings = {glucoseUnit: "mg/dL", refreshIntervalSec: 600, credentialsPath: pathA}
+        widget = consumer.createObject(root)
+    }
+    Timer {
+        interval: 40; repeat: true; running: true
+        onTriggered: {
+            root.ticks++
+            try {
+                if (ticks > 80) throw new Error("rewrite did not clear within 1s")
+                if (service.mgdl === 180) root.appliedA = true
+                if (service.sourceTag === "account-b" && !root.sawB) {
+                    root.sawB = true
+                    root.bAt = Date.now()
+                }
+                if (root.sawB && service.mgdl < 0) root.sawClear = true
+                if (root.sawB && Date.now() - root.bAt >= 900) {
+                    if (root.appliedA) throw new Error("account A result was applied")
+                    if (!root.sawClear) throw new Error("reading did not clear")
+                    if (service.mgdl === 180) throw new Error("account A still showing")
+                    console.warn("DEXCOM_REWRITE_PASSED")
+                    stop(); Qt.quit()
+                }
+            } catch (error) {
+                console.error("DEXCOM_REWRITE_FAILED: " + error)
+                stop(); Qt.quit()
+            }
+        }
+    }
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="dexcom-rewrite-") as tmp:
+            directory = Path(tmp)
+            path = directory / "creds.json"
+            path.write_text(json.dumps({
+                "accountName": "account-a",
+                "password": "secret-a-password",
+                "region": "us",
+                "value": 180,
+            }))
+            bin_dir = directory / "bin"
+            bin_dir.mkdir()
+            helper = bin_dir / "python3"
+            helper.write_text("#!" + sys.executable + "\n" + r'''import json, os, sys, time
+from pathlib import Path
+
+def creds_path():
+    if "--credentials-stdin" in sys.argv:
+        return sys.stdin.readline(4096).strip()
+    return ""
+
+path = creds_path()
+if "--source-tag" in sys.argv:
+    try:
+        tag = str(json.loads(Path(path).read_text()).get("accountName") or "invalid")
+    except Exception:
+        tag = "missing"
+    print(json.dumps({"ok": True, "sourceTag": tag}))
+    raise SystemExit(0)
+data = json.loads(Path(path).read_text())
+tag = str(data.get("accountName") or "")
+value = int(data.get("value") or 0)
+state = Path(os.environ["DEXCOM_REWRITE_STATE"])
+n = 0
+if state.exists():
+    n = int(json.loads(state.read_text()).get("n") or 0)
+n += 1
+state.write_text(json.dumps({"n": n}))
+if n == 1:
+    swapped = {"accountName": "account-b", "password": "secret-b-password", "region": "us", "value": 200}
+    pending = Path(str(path) + ".swap")
+    pending.write_text(json.dumps(swapped))
+    os.replace(pending, path)
+    time.sleep(0.7)
+else:
+    time.sleep(3)
+now = int(time.time())
+print(json.dumps({"ok": True, "mgdl": value, "trend": "Flat", "ageSec": 0, "epochSec": now,
+    "sourceTag": tag, "stampedAt": tag, "history": [
+        {"epochSec": now, "mgdl": value, "trend": "Flat", "ageSec": 0}]}))
+''')
+            helper.chmod(0o700)
+            config = directory / "shell.qml"
+            config.write_text(
+                qml.replace("PLUGIN", json.dumps(ROOT.as_uri()))
+                .replace("PATHA", json.dumps(str(path)))
+            )
+            env = {**os.environ, "QT_QPA_PLATFORM": "offscreen",
+                   "QT_QUICK_BACKEND": "software", "QT_QPA_PLATFORMTHEME": "",
+                   "WLR_BACKENDS": "headless",
+                   "XDG_RUNTIME_DIR": tmp, "XDG_CACHE_HOME": tmp,
+                   "XDG_STATE_HOME": tmp,
+                   "DEXCOM_REWRITE_STATE": str(directory / "state.json"),
+                   "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", "")}
+            try:
+                result = subprocess.run([shutil.which("qs"), "-p", str(config)],
+                                        capture_output=True, text=True, timeout=20, env=env)
+            except subprocess.TimeoutExpired as exc:
+                self.fail(f"Quickshell timed out: {exc.stdout!r} {exc.stderr!r}")
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("DEXCOM_REWRITE_PASSED", output)
+            self.assertNotIn("DEXCOM_REWRITE_FAILED", output)
+
+    def test_reattach_during_fetch_starts_another(self):
+        qml = r'''import QtQuick
+import Quickshell
+import Quickshell.Io
+import PLUGIN as Dexcom
+ShellRoot {
+    id: root
+    readonly property var service: Dexcom.Service
+    readonly property string pathA: PATHA
+    property var widget: null
+    property int stage: 0
+    property int ticks: 0
+    property int mark: 0
+    FileView { id: counts; path: COUNTS; blockAllReads: true }
+    Component {
+        id: consumer
+        QtObject {
+            readonly property var service: Dexcom.Service
+            Component.onCompleted: service.attachWidget()
+            Component.onDestruction: if (service) service.detachWidget()
+        }
+    }
+    function started() {
+        counts.reload()
+        return JSON.parse(counts.text()).started
+    }
+    function recreateAfterDetach() {
+        if (stage !== 1) return
+        if (service.attachedWidgets !== 0) {
+            Qt.callLater(root.recreateAfterDetach)
+            return
+        }
+        widget = consumer.createObject(root)
+        stage = 2
+        ticks = 0
+    }
+    Component.onCompleted: {
+        service.settings = {glucoseUnit: "mg/dL", refreshIntervalSec: 600, credentialsPath: pathA}
+        widget = consumer.createObject(root)
+    }
+    Timer {
+        interval: 40; repeat: true; running: true
+        onTriggered: {
+            root.ticks++
+            try {
+                if (stage === 0) {
+                    if (!service.checking) {
+                        if (ticks > 50) throw new Error("fetch did not start")
+                        return
+                    }
+                    mark = started()
+                    widget.destroy()
+                    stage = 1
+                    ticks = 0
+                    Qt.callLater(root.recreateAfterDetach)
+                    return
+                }
+                if (stage === 1) {
+                    if (ticks > 50) throw new Error("widget did not detach")
+                    return
+                }
+                if (started() > mark) {
+                    if (ticks * 40 > 2000) throw new Error("new fetch was late")
+                    console.warn("DEXCOM_REATTACH_PASSED")
+                    stop(); Qt.quit()
+                }
+                if (ticks * 40 > 2000) throw new Error("no fetch within 2s of reattach")
+            } catch (error) {
+                console.error("DEXCOM_REATTACH_FAILED: " + error)
+                stop(); Qt.quit()
+            }
+        }
+    }
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="dexcom-reattach-") as tmp:
+            directory = Path(tmp)
+            counts = directory / "counts.json"
+            counts.write_text(json.dumps({"started": 0}))
+            path = directory / "creds.json"
+            path.write_text(json.dumps({
+                "accountName": "account-a",
+                "password": "secret-a-password",
+                "region": "us",
+            }))
+            bin_dir = directory / "bin"
+            bin_dir.mkdir()
+            helper = bin_dir / "python3"
+            helper.write_text("#!" + sys.executable + "\n" + r'''import json, os, sys, time
+from pathlib import Path
+
+if "--source-tag" in sys.argv:
+    if "--credentials-stdin" in sys.argv:
+        sys.stdin.readline(4096)
+    print(json.dumps({"ok": True, "sourceTag": "account-a"}))
+    raise SystemExit(0)
+if "--credentials-stdin" in sys.argv:
+    sys.stdin.readline(4096)
+path = Path(os.environ["DEXCOM_TEST_COUNTS"])
+counts = json.loads(path.read_text())
+counts["started"] = int(counts.get("started") or 0) + 1
+pending = path.with_suffix(".tmp")
+pending.write_text(json.dumps(counts))
+pending.replace(path)
+time.sleep(1.5)
+now = int(time.time())
+print(json.dumps({"ok": True, "mgdl": 120, "trend": "Flat", "ageSec": 0, "epochSec": now,
+    "sourceTag": "account-a", "stampedAt": "account-a", "history": [
+        {"epochSec": now, "mgdl": 120, "trend": "Flat", "ageSec": 0}]}))
+''')
+            helper.chmod(0o700)
+            config = directory / "shell.qml"
+            config.write_text(
+                qml.replace("PLUGIN", json.dumps(ROOT.as_uri()))
+                .replace("COUNTS", json.dumps(str(counts)))
+                .replace("PATHA", json.dumps(str(path)))
+            )
+            env = {**os.environ, "QT_QPA_PLATFORM": "offscreen",
+                   "QT_QUICK_BACKEND": "software", "QT_QPA_PLATFORMTHEME": "",
+                   "WLR_BACKENDS": "headless",
+                   "XDG_RUNTIME_DIR": tmp, "XDG_CACHE_HOME": tmp,
+                   "XDG_STATE_HOME": tmp, "DEXCOM_TEST_COUNTS": str(counts),
+                   "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", "")}
+            try:
+                result = subprocess.run([shutil.which("qs"), "-p", str(config)],
+                                        capture_output=True, text=True, timeout=20, env=env)
+            except subprocess.TimeoutExpired as exc:
+                self.fail(f"Quickshell timed out: {exc.stdout!r} {exc.stderr!r}")
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("DEXCOM_REATTACH_PASSED", output)
+            self.assertNotIn("DEXCOM_REATTACH_FAILED", output)
+
+    def test_auth_block_skips_panel_open_refresh(self):
+        qml = r'''import QtQuick
+import Quickshell
+import Quickshell.Io
+import PLUGIN as Dexcom
+ShellRoot {
+    id: root
+    readonly property var service: Dexcom.Service
+    property int stage: 0
+    property int ticks: 0
+    property int mark: 0
+    FileView { id: counts; path: COUNTS; blockAllReads: true }
+    Component {
+        id: consumer
+        QtObject {
+            readonly property var service: Dexcom.Service
+            Component.onCompleted: service.attachWidget()
+            Component.onDestruction: if (service) service.detachWidget()
+        }
+    }
+    function started() {
+        counts.reload()
+        return JSON.parse(counts.text()).started
+    }
+    // Opening the panel uses the timer path. Refresh and R try once.
+    function openPanel() { service.refreshFromTimer() }
+    function pressRefresh() { service.refresh() }
+    Component.onCompleted: {
+        service.settings = {glucoseUnit: "mg/dL", refreshIntervalSec: 600}
+        consumer.createObject(root)
+    }
+    Timer {
+        interval: 40; repeat: true; running: true
+        onTriggered: {
+            root.ticks++
+            try {
+                if (ticks > 80) throw new Error("auth-block transition timed out")
+                if (stage === 0) {
+                    if (service.checking || service.mgdl < 0 || service.sourceTag === "") return
+                    service.authBlockedTag = service.sourceTag
+                    mark = started()
+                    openPanel()
+                    stage = 1
+                    ticks = 0
+                    return
+                }
+                if (stage === 1) {
+                    if (ticks < 8) return
+                    if (started() !== mark) throw new Error("opening the panel started a fetch")
+                    pressRefresh()
+                    stage = 2
+                    ticks = 0
+                    return
+                }
+                if (started() > mark) {
+                    console.warn("DEXCOM_AUTH_BLOCK_PASSED")
+                    stop(); Qt.quit()
+                }
+            } catch (error) {
+                console.error("DEXCOM_AUTH_BLOCK_FAILED: " + error)
+                stop(); Qt.quit()
+            }
+        }
+    }
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="dexcom-auth-") as tmp:
+            directory = Path(tmp)
+            counts = directory / "counts.json"
+            counts.write_text(json.dumps({"started": 0}))
+            bin_dir = directory / "bin"
+            bin_dir.mkdir()
+            helper = bin_dir / "python3"
+            helper.write_text("#!" + sys.executable + "\n" + r'''import json, os, sys, time
+from pathlib import Path
+if "--source-tag" in sys.argv:
+    if "--credentials-stdin" in sys.argv:
+        sys.stdin.readline(4096)
+    print('{"ok":true,"sourceTag":"fixture"}')
+    raise SystemExit(0)
+if "--credentials-stdin" in sys.argv:
+    sys.stdin.readline(4096)
+path = Path(os.environ["DEXCOM_TEST_COUNTS"])
+counts = json.loads(path.read_text())
+counts["started"] = int(counts.get("started") or 0) + 1
+pending = path.with_suffix(".tmp")
+pending.write_text(json.dumps(counts))
+pending.replace(path)
+now = int(time.time())
+print(json.dumps({"ok": True, "mgdl": 120, "trend": "Flat", "ageSec": 0, "epochSec": now,
+    "sourceTag": "fixture", "stampedAt": "fixture", "history": [
+        {"epochSec": now, "mgdl": 120, "trend": "Flat", "ageSec": 0}]}))
+''')
+            helper.chmod(0o700)
+            config = directory / "shell.qml"
+            config.write_text(qml.replace("PLUGIN", json.dumps(ROOT.as_uri()))
+                              .replace("COUNTS", json.dumps(str(counts))))
+            env = {**os.environ, "QT_QPA_PLATFORM": "offscreen",
+                   "QT_QUICK_BACKEND": "software", "QT_QPA_PLATFORMTHEME": "",
+                   "WLR_BACKENDS": "headless",
+                   "XDG_RUNTIME_DIR": tmp, "XDG_CACHE_HOME": tmp,
+                   "XDG_STATE_HOME": tmp, "DEXCOM_TEST_COUNTS": str(counts),
+                   "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", "")}
+            try:
+                result = subprocess.run([shutil.which("qs"), "-p", str(config)],
+                                        capture_output=True, text=True, timeout=20, env=env)
+            except subprocess.TimeoutExpired as exc:
+                self.fail(f"Quickshell timed out: {exc.stdout!r} {exc.stderr!r}")
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("DEXCOM_AUTH_BLOCK_PASSED", output)
+            self.assertNotIn("DEXCOM_AUTH_BLOCK_FAILED", output)

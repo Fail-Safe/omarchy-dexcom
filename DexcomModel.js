@@ -49,7 +49,9 @@ var TREND_NAMES = {
   "8": "Not Computable",
   "notcomputable": "Not Computable",
   "9": "Rate Out-of-Range",
-  "rateoutofrange": "Rate Out-of-Range"
+  "rateoutofrange": "Rate Out-of-Range",
+  "0": "None",
+  "none": "None"
 }
 
 var RANGE_HOURS = [1, 4, 12, 24]
@@ -129,8 +131,8 @@ function coloredTrendSegments(points, urgentLow, low, high, urgentHigh) {
   return segments
 }
 
-// Dexcom Share reports mg/dL. Display may convert with the usual clinical factor.
-var MGDL_PER_MMOL = 18.0
+// IFCC conversion: 1 mmol/L = 18.0156 mg/dL. Display rounds mmol/L to 0.1.
+var MGDL_PER_MMOL = 18.0156
 
 function normalizeUnit(unit) {
   var raw = String(unit || "").trim().toLowerCase()
@@ -186,6 +188,14 @@ function formatAge(seconds) {
 // reading is no longer current. Callers re-check this against the clock
 // between fetches. A missing timestamp is "unknown", never the current time.
 var STALE_AFTER_SEC = 15 * 60
+
+function retryDelaySec(streak) {
+  var step = parseInt(streak, 10)
+  if (!isFinite(step) || step < 0) step = 0
+  var delay = 90 * Math.pow(2, step)
+  if (delay > 1800) delay = 1800
+  return delay
+}
 // A Share clock a few minutes ahead of this machine is skew. Further ahead
 // is not a usable timestamp, so the reading is unknown rather than live.
 var FUTURE_TOLERANCE_SEC = 300
@@ -206,7 +216,10 @@ function readingState(epochSec, nowSec) {
   return "live"
 }
 
-function displayLevel(level, state) {
+function displayLevel(level, state, lastError, checking) {
+  // A failed fetch keeps the last value, but the chip must not stay the
+  // in-range color while that error is showing.
+  if (lastError && !checking) return "unknown"
   if (state !== "live") return "unknown"
   if (!level) return "unknown"
   return level
@@ -238,25 +251,25 @@ function readingMeta(trend, ageText, state, mgdl) {
 function readingTooltip(mgdl, glucoseText, arrow, ageText, state, paused, lastError) {
   var pause = paused ? " (paused)" : ""
   var withArrow = glucoseText + (arrow ? " " + arrow : "")
-  if (state === "stale") return "Dexcom: stale — " + withArrow + " · " + ageText + pause
+  var error = lastError ? " — " + lastError : ""
+  if (state === "stale") return "Dexcom: stale — " + withArrow + " · " + ageText + error + pause
   if (!isFinite(mgdl) || mgdl < 0)
-    return "Dexcom: offline" + (lastError ? " — " + lastError : "")
-  if (state !== "live") return "Dexcom: unavailable — timestamp unknown"
-  return "Dexcom: " + withArrow + " · " + ageText + pause
+    return "Dexcom: offline" + error
+  if (state !== "live") return "Dexcom: unavailable — timestamp unknown" + error
+  return "Dexcom: " + withArrow + " · " + ageText + error + pause
 }
 
 function readingStatusMessage(mgdl, glucoseText, ageText, state, paused, checking, lastError) {
   if (paused) return "Monitoring paused"
   if (checking) return "Fetching…"
+  if (lastError) return String(lastError)
   if (state === "stale") return "Last reading is stale · " + ageText
   if (isFinite(mgdl) && mgdl >= 0 && state !== "live") return glucoseText + " · timestamp unknown"
-  return lastError ? String(lastError) : ""
+  return ""
 }
 
 function readingStatusIsError(mgdl, state, paused, checking, lastError) {
   if (paused || checking || !lastError) return false
-  if (state === "stale") return false
-  if (isFinite(mgdl) && mgdl >= 0 && state !== "live") return false
   return true
 }
 
@@ -286,34 +299,6 @@ function finiteEpoch(value) {
 // Identity of a Dexcom Share source. The password is hashed, not stored.
 // Same contents produce the same fingerprint; username, password, region,
 // application id, or account id changes produce a different one.
-function fnv1a(text) {
-  var hash = 2166136261
-  var value = String(text || "")
-  for (var i = 0; i < value.length; i++) {
-    hash ^= value.charCodeAt(i)
-    // 16777619 = 2^24 + 2^8 + 2^7 + 2^4 + 2^1, kept in uint32 without Math.imul.
-    hash = (hash + ((hash << 1) + (hash << 4) + (hash << 7) + (hash << 8) + (hash << 24))) >>> 0
-  }
-  return hash.toString(16)
-}
-
-function sourceFingerprint(rawText) {
-  var text = String(rawText || "")
-  var data
-  try {
-    data = JSON.parse(text)
-  } catch (e) {
-    return "invalid:" + fnv1a(text)
-  }
-  if (!data || Object.prototype.toString.call(data) !== "[object Object]")
-    return "invalid:" + fnv1a(text)
-  var account = String(data.accountName || data.username || "").trim()
-  var password = data.password == null ? "" : String(data.password)
-  var region = String(data.region || "us").trim().toLowerCase()
-  var applicationId = String(data.applicationId || "").trim()
-  var accountId = String(data.accountId || "").trim()
-  return fnv1a([account, password, region, applicationId, accountId].join("\0"))
-}
 
 
 function normalizeHistory(rawHistory) {
@@ -413,6 +398,205 @@ function formatClock(epochSec) {
   return hr + ":" + mm + " " + ampm
 }
 
+// Space between a centered hour label and the left edge, or the right-edge
+// "now" label. Widths come from the caller (canvas measureText), not from
+// how many minutes past the hour it is.
+var CHART_AXIS_GAP = 6
+
+function chartLabelFits(centerX, labelWidth, plotW, nowWidth, gap) {
+  if (!isFinite(centerX) || !isFinite(labelWidth) || !isFinite(plotW) || plotW <= 0) return false
+  if (labelWidth < 0) return false
+  var g = isFinite(gap) && gap >= 0 ? gap : CHART_AXIS_GAP
+  var nowW = isFinite(nowWidth) && nowWidth > 0 ? nowWidth : 0
+  var left = centerX - labelWidth / 2
+  var right = centerX + labelWidth / 2
+  return left >= g && right + g <= plotW - nowW
+}
+
+function formatWallClock(hour, minute) {
+  var h = hour
+  var ampm = h >= 12 ? "PM" : "AM"
+  var hr = h % 12
+  if (hr === 0) hr = 12
+  var mm = minute < 10 ? "0" + minute : String(minute)
+  return hr + ":" + mm + " " + ampm
+}
+
+function addWallMinutes(wall, stepMin) {
+  var total = wall.h * 60 + wall.min + stepMin
+  var dayDelta = Math.floor(total / 1440)
+  total = ((total % 1440) + 1440) % 1440
+  var shifted = new Date(Date.UTC(wall.y, wall.m, wall.d + dayDelta))
+  return {
+    y: shifted.getUTCFullYear(),
+    m: shifted.getUTCMonth(),
+    d: shifted.getUTCDate(),
+    h: Math.floor(total / 60),
+    min: total % 60
+  }
+}
+
+// Local fields for an epoch. offsetMinutes(epochSec), when passed, is minutes
+// east of UTC at that instant (DST included). Otherwise the runtime zone is used.
+function wallFields(epochSec, offsetMinutes) {
+  if (typeof offsetMinutes === "function") {
+    var off = offsetMinutes(epochSec)
+    if (!isFinite(off)) off = 0
+    var shifted = new Date((epochSec + off * 60) * 1000)
+    return {
+      y: shifted.getUTCFullYear(),
+      m: shifted.getUTCMonth(),
+      d: shifted.getUTCDate(),
+      h: shifted.getUTCHours(),
+      min: shifted.getUTCMinutes(),
+      off: off
+    }
+  }
+  var d = new Date(epochSec * 1000)
+  return {
+    y: d.getFullYear(),
+    m: d.getMonth(),
+    d: d.getDate(),
+    h: d.getHours(),
+    min: d.getMinutes(),
+    off: -d.getTimezoneOffset()
+  }
+}
+
+// Epochs for a wall-clock time. A skipped DST hour yields none. A repeated
+// hour yields both instants, earlier first. No NaN entries.
+function epochsForWall(wall, offsetMinutes) {
+  var first
+  if (typeof offsetMinutes === "function") {
+    var utc = Math.floor(Date.UTC(wall.y, wall.m, wall.d, wall.h, wall.min, 0) / 1000)
+    var epoch = utc
+    for (var i = 0; i < 4; i++) {
+      var off = offsetMinutes(epoch)
+      if (!isFinite(off)) return []
+      epoch = utc - off * 60
+    }
+    var got = wallFields(epoch, offsetMinutes)
+    if (got.y !== wall.y || got.m !== wall.m || got.d !== wall.d || got.h !== wall.h || got.min !== wall.min)
+      return []
+    first = epoch
+  } else {
+    var built = new Date(wall.y, wall.m, wall.d, wall.h, wall.min, 0, 0)
+    if (!isFinite(built.getTime())) return []
+    if (built.getFullYear() !== wall.y || built.getMonth() !== wall.m || built.getDate() !== wall.d ||
+        built.getHours() !== wall.h || built.getMinutes() !== wall.min)
+      return []
+    first = Math.floor(built.getTime() / 1000)
+  }
+  if (!isFinite(first)) return []
+  var out = [first]
+  var twin = first + 3600
+  var again = wallFields(twin, offsetMinutes)
+  var here = wallFields(first, offsetMinutes)
+  if (again.y === wall.y && again.m === wall.m && again.d === wall.d &&
+      again.h === wall.h && again.min === wall.min && again.off !== here.off)
+    out.push(twin)
+  return out
+}
+
+function localTickEpochs(xMin, xMax, stepMin, offsetMinutes) {
+  var origin = wallFields(xMin, offsetMinutes)
+  var total = Math.floor((origin.h * 60 + origin.min) / stepMin) * stepMin
+  var wall = {
+    y: origin.y,
+    m: origin.m,
+    d: origin.d,
+    h: Math.floor(total / 60),
+    min: total % 60
+  }
+  var ticks = []
+  var seen = {}
+  for (var guard = 0; guard < 400; guard++) {
+    var epochs = epochsForWall(wall, offsetMinutes)
+    var earliest = epochs.length ? epochs[0] : NaN
+    if (isFinite(earliest) && earliest >= xMax) break
+    for (var i = 0; i < epochs.length; i++) {
+      var sec = epochs[i]
+      if (!isFinite(sec) || sec < xMin || sec >= xMax || seen[sec]) continue
+      seen[sec] = true
+      ticks.push(sec)
+    }
+    var next = addWallMinutes(wall, stepMin)
+    if (next.y === wall.y && next.m === wall.m && next.d === wall.d && next.h === wall.h && next.min === wall.min)
+      break
+    wall = next
+  }
+  ticks.sort(function(a, b) { return a - b })
+  return ticks
+}
+
+// Hour labels for the panel chart. x is plot-relative (0 at the left edge,
+// plotW at the right, where "now" is right-aligned). Ticks sit on local
+// wall-clock hours (and half hours in the 4h window), not UTC hours.
+// offsetMinutes(epochSec) is optional and is minutes east of UTC; omit it to
+// use the runtime zone. A tick is returned even when its text is omitted.
+function chartTimeAxis(nowSec, hours, plotW, measure, gap, offsetMinutes) {
+  var g = isFinite(gap) && gap >= 0 ? gap : CHART_AXIS_GAP
+  var widthOf = function(text) {
+    var n = measure(String(text))
+    return isFinite(n) && n > 0 ? n : 0
+  }
+  var nowText = "now"
+  var nowWidth = widthOf(nowText)
+  var spanHours = isFinite(hours) && hours > 0 ? hours : 1
+  var span = spanHours * 3600
+  var xMax = isFinite(nowSec) ? nowSec : Math.floor(Date.now() / 1000)
+  var xMin = xMax - span
+  if (spanHours < 4) {
+    var leftText = spanHours + "h ago"
+    var leftWidth = widthOf(leftText)
+    var leftX = g + leftWidth / 2
+    var showLeft = chartLabelFits(leftX, leftWidth, plotW, nowWidth, g)
+    return {
+      nowText: nowText,
+      nowWidth: nowWidth,
+      leftText: showLeft ? leftText : "",
+      leftX: leftX,
+      ticks: []
+    }
+  }
+  var stepMin = spanHours >= 12 ? 60 : 30
+  var labelEveryHours = spanHours >= 24 ? 4 : (spanHours >= 12 ? 3 : 1)
+  var epochs = localTickEpochs(xMin, xMax, stepMin, offsetMinutes)
+  var ticks = []
+  var lastLabel = ""
+  var lastLabelEpoch = -1
+  for (var i = 0; i < epochs.length; i++) {
+    var tx = epochs[i]
+    var fields = wallFields(tx, offsetMinutes)
+    var x = ((tx - xMin) / span) * plotW
+    var wantLabel = fields.min === 0 && fields.h % labelEveryHours === 0
+    var clock = wantLabel ? formatWallClock(fields.h, fields.min) : ""
+    // The repeated hour of a fall-back is a second tick, not a second copy of the label.
+    var duplicate = wantLabel && clock === lastLabel && tx - lastLabelEpoch < 3 * 3600
+    var labelWidth = clock && !duplicate ? widthOf(clock) : 0
+    var labeled = wantLabel && !duplicate && clock !== "" && chartLabelFits(x, labelWidth, plotW, nowWidth, g)
+    if (labeled) {
+      lastLabel = clock
+      lastLabelEpoch = tx
+    }
+    ticks.push({
+      epochSec: tx,
+      x: x,
+      text: labeled ? clock : "",
+      labelWidth: labelWidth,
+      major: fields.min === 0,
+      labeled: labeled
+    })
+  }
+  return {
+    nowText: nowText,
+    nowWidth: nowWidth,
+    leftText: "",
+    leftX: 0,
+    ticks: ticks
+  }
+}
+
 function parseFetchPayload(raw) {
   var text = String(raw || "").trim()
   if (!text) return { ok: false, error: "Empty response" }
@@ -423,7 +607,14 @@ function parseFetchPayload(raw) {
     return { ok: false, error: "Invalid JSON from fetch helper" }
   }
   if (!data || data.ok !== true) {
-    return { ok: false, error: (data && data.error) ? String(data.error) : "Fetch failed" }
+    var retry = parseInt(data && data.retryAfterSec, 10)
+    return {
+      ok: false,
+      error: (data && data.error) ? String(data.error) : "Fetch failed",
+      sourceTag: data && data.sourceTag ? String(data.sourceTag) : "",
+      retryAfterSec: isFinite(retry) && retry > 0 ? retry : 0,
+      authRejected: !!(data && data.authRejected === true)
+    }
   }
   var mgdl = parseInt(data.mgdl, 10)
   if (!isFinite(mgdl)) return { ok: false, error: "Missing glucose value" }
@@ -441,6 +632,8 @@ function parseFetchPayload(raw) {
     ageSec: isFinite(parseInt(data.ageSec, 10)) ? parseInt(data.ageSec, 10) : -1,
     epochSec: epochSec,
     history: history,
+    sourceTag: data.sourceTag ? String(data.sourceTag) : "",
+    retryAfterSec: 0,
     error: ""
   }
 }

@@ -3,9 +3,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import importlib.util
 import io
 import json
+import os
+import re
+import shutil
 import sys
 import tempfile
 import time
@@ -15,6 +20,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = ROOT / "dexcom_fetch.py"
+_SAVED_XDG = os.environ.get("XDG_CACHE_HOME")
+_XDG_DIR = tempfile.mkdtemp(prefix="dexcom-xdg-")
+os.environ["XDG_CACHE_HOME"] = _XDG_DIR
+
+
+def tearDownModule():
+    if _SAVED_XDG is None:
+        os.environ.pop("XDG_CACHE_HOME", None)
+    else:
+        os.environ["XDG_CACHE_HOME"] = _SAVED_XDG
+    shutil.rmtree(_XDG_DIR, ignore_errors=True)
 
 
 def load_module():
@@ -46,6 +62,10 @@ class ParseStampTests(unittest.TestCase):
         stamped, age = df.parse_stamp({"WT": "Date(1700000000000)"})
         self.assertEqual(stamped, 1700000000)
         self.assertGreaterEqual(age, 0)
+
+    def test_seconds_stamp_is_not_divided_again(self):
+        stamped, _age = df.parse_stamp({"ST": "Date(1700000000)"})
+        self.assertEqual(stamped, 1700000000)
 
     def test_prefers_wt_over_st(self):
         stamped, _ = df.parse_stamp(
@@ -246,6 +266,17 @@ class NormalizeTests(unittest.TestCase):
         self.assertEqual(payload["history"][0]["epochSec"], recent)
         self.assertNotEqual(payload["epochSec"], recent)
 
+    def test_duplicate_epochs_keep_one_point(self):
+        payload = df.normalize(
+            [
+                {"Value": 100, "Trend": "Flat", "WT": "Date(1700000000000)"},
+                {"Value": 130, "Trend": "SingleUp", "WT": "Date(1700000000000)"},
+            ]
+        )
+        self.assertEqual(len(payload["history"]), 1)
+        self.assertEqual(payload["history"][0]["mgdl"], 130)
+        self.assertEqual(payload["mgdl"], 130)
+
     def test_missing_points_exits(self):
         with unittest.mock.patch.object(df.sys.stdout, "write"):
             with self.assertRaises(SystemExit) as raised:
@@ -329,6 +360,29 @@ class SessionCacheTests(unittest.TestCase):
             cache_path = Path(tmp) / "session.json"
             df.save_cached_session(cache_path, creds, sid)
             self.assertIsNone(df.load_cached_session(cache_path, other))
+            self.assertFalse(cache_path.exists())
+
+    def test_password_change_drops_session_cache(self):
+        creds = {
+            "accountName": "caregiver@example.com",
+            "region": "us",
+            "password": "secret-password",
+            "applicationId": df.APP_ID,
+            "base": df.HOSTS["us"],
+        }
+        other = dict(creds)
+        other["password"] = "different-password"
+        sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "omarchy-dexcom"
+            cache_path = cache_dir / "session.json"
+            df.save_cached_session(cache_path, creds, sid)
+            self.assertEqual(cache_dir.stat().st_mode & 0o777, 0o700)
+            stored = cache_path.read_text()
+            self.assertNotIn("secret-password", stored)
+            self.assertIn("sourceTag", stored)
+            self.assertIsNone(df.load_cached_session(cache_path, other))
+            self.assertFalse(cache_path.exists())
 
 
 class ReadGlucoseTests(unittest.TestCase):
@@ -479,8 +533,9 @@ class LoginTests(unittest.TestCase):
 
 class TransportTests(unittest.TestCase):
     def test_http_url_is_refused_without_connecting(self):
-        data, error = df.http_json("http://share2.dexcom.com/ShareWebServices", {})
+        data, error, code = df.http_json("http://share2.dexcom.com/ShareWebServices", {})
         self.assertIsNone(data)
+        self.assertIsNone(code)
         self.assertEqual(error, "Refusing non-HTTPS URL")
 
     def test_redirect_off_https_is_refused(self):
@@ -499,6 +554,499 @@ class TransportTests(unittest.TestCase):
         )
         self.assertIsNotNone(redirected)
         self.assertTrue(redirected.full_url.startswith("https://"))
+
+    def test_known_dexcom_code_does_not_echo_the_body(self):
+        body = json.dumps({
+            "Code": "AccountPasswordInvalid",
+            "Message": "secret-password for caregiver@example.com",
+        }).encode()
+        error = df.urllib.error.HTTPError(
+            "https://share2.dexcom.com/ShareWebServices",
+            500,
+            "Server Error",
+            hdrs=None,
+            fp=io.BytesIO(body),
+        )
+        with unittest.mock.patch.object(df.urllib.request, "urlopen", side_effect=error):
+            data, message, code = df.http_json("https://share2.dexcom.com/ShareWebServices", {})
+        self.assertIsNone(data)
+        self.assertEqual(code, "AccountPasswordInvalid")
+        self.assertNotIn("secret-password", message)
+        self.assertNotIn("caregiver@example.com", message)
+        self.assertIn("rejected", message.lower())
+
+
+class SourceTagTests(unittest.TestCase):
+    def write_creds(self, directory: Path, name: str, payload: dict) -> Path:
+        path = directory / name
+        df._write_private_json(path, payload)
+        return path
+
+    def test_source_tag_hides_secrets_and_ignores_formatting(self):
+        password = "secret-password"
+        account = {
+            "accountName": "caregiver@example.com",
+            "password": password,
+            "region": "us",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            compact = self.write_creds(directory, "a.json", account)
+            pretty = directory / "b.json"
+            pretty.write_text(json.dumps({
+                "region": "US",
+                "password": password,
+                "username": "caregiver@example.com",
+            }, indent=2))
+            os.chmod(pretty, 0o600)
+            self.assertEqual(df.compute_source_tag(compact), df.compute_source_tag(pretty))
+            output = io.StringIO()
+            argv = ["dexcom_fetch.py", "--source-tag", "--credentials", str(compact)]
+            with unittest.mock.patch.object(df.sys, "argv", argv), \
+                    unittest.mock.patch.object(df.sys, "stdout", output):
+                with self.assertRaises(SystemExit) as raised:
+                    df.main()
+            self.assertEqual(raised.exception.code, 0)
+            text = output.getvalue()
+            self.assertNotIn(password, text)
+            self.assertNotIn("caregiver@example.com", text)
+            payload = json.loads(text)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(len(payload["sourceTag"]), 64)
+
+    def test_identity_field_changes_the_tag(self):
+        base = {
+            "accountName": "caregiver@example.com",
+            "password": "secret-password",
+            "region": "us",
+            "applicationId": df.APP_ID,
+            "accountId": "",
+        }
+        original = df.identity_source_tag(base)
+        for field, value in (
+            ("password", "other-password"),
+            ("region", "ous"),
+            ("accountName", "other@example.com"),
+            ("applicationId", "app-other"),
+            ("accountId", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+        ):
+            changed = dict(base)
+            changed[field] = value
+            self.assertNotEqual(original, df.identity_source_tag(changed), field)
+
+    def test_source_tag_rejects_unsafe_files(self):
+        password = "secret-password"
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            good = self.write_creds(directory, "good.json", {
+                "accountName": "caregiver@example.com",
+                "password": password,
+                "region": "us",
+            })
+            missing = directory / "missing.json"
+            self.assertEqual(df.compute_source_tag(missing), "missing")
+            invalid = directory / "invalid.json"
+            invalid.write_text("{not-json")
+            os.chmod(invalid, 0o600)
+            self.assertEqual(df.compute_source_tag(invalid), "invalid")
+            loose = directory / "loose.json"
+            loose.write_text(good.read_text())
+            os.chmod(loose, 0o644)
+            self.assertEqual(df.compute_source_tag(loose), "unreadable")
+            link = directory / "link.json"
+            os.symlink(good, link)
+            self.assertEqual(df.compute_source_tag(link), "unreadable")
+            huge = directory / "huge.json"
+            fd = os.open(huge, os.O_WRONLY | os.O_CREAT, 0o600)
+            try:
+                os.write(fd, b"x" * (df.MAX_CREDENTIAL_BYTES + 1))
+            finally:
+                os.close(fd)
+            self.assertEqual(df.compute_source_tag(huge), "too_large")
+            for path in (missing, invalid, loose, link, huge):
+                output = io.StringIO()
+                argv = ["dexcom_fetch.py", "--source-tag", "--credentials", str(path)]
+                with unittest.mock.patch.object(df.sys, "argv", argv), \
+                        unittest.mock.patch.object(df.sys, "stdout", output):
+                    with self.assertRaises(SystemExit) as raised:
+                        df.main()
+                self.assertEqual(raised.exception.code, 0)
+                self.assertNotIn(password, output.getvalue())
+
+    def test_unexpected_exception_does_not_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.write_creds(Path(tmp), "creds.json", {
+                "accountName": "caregiver@example.com",
+                "password": "secret-password",
+                "region": "us",
+            })
+            output = io.StringIO()
+            error = io.StringIO()
+            argv = ["dexcom_fetch.py", "--credentials", str(path), "--session-cache", str(Path(tmp) / "session.json")]
+            with unittest.mock.patch.object(df.sys, "argv", argv), \
+                    unittest.mock.patch.object(df.sys, "stdout", output), \
+                    unittest.mock.patch.object(df.sys, "stderr", error), \
+                    unittest.mock.patch.object(df, "login", return_value="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"), \
+                    unittest.mock.patch.object(df, "read_glucose", return_value=([{"Value": 100}], None)), \
+                    unittest.mock.patch.object(df, "normalize", side_effect=RuntimeError("secret-password")):
+                with self.assertRaises(SystemExit) as raised:
+                    df.main()
+            self.assertEqual(raised.exception.code, 1)
+            combined = output.getvalue() + error.getvalue()
+            self.assertNotIn("Traceback", combined)
+            self.assertNotIn("secret-password", combined)
+            self.assertEqual(json.loads(output.getvalue())["error"], "Fetch failed")
+
+
+class PluginSurfaceTests(unittest.TestCase):
+    def test_service_does_not_read_credentials_in_qml(self):
+        service = (ROOT / "Service.qml").read_text()
+        model = (ROOT / "DexcomModel.js").read_text()
+        self.assertIn("preload: false", service)
+        self.assertNotIn(".text(", service)
+        self.assertNotIn(".reload(", service)
+        self.assertNotIn("blockLoading: true", service)
+        self.assertNotIn("sourceFingerprint", service)
+        self.assertNotIn("fnv1a", model)
+        self.assertNotIn("DEXCOM_SHARE_CREDENTIALS", service)
+        self.assertNotIn("environment:", service)
+        self.assertIn("--credentials-stdin", service)
+        self.assertIn("id: probeWatchdog", service)
+        self.assertIn("probeWatchdog.restart()", service)
+        self.assertNotIn("onReadingStateChanged", service)
+
+    def test_panel_open_does_not_bypass_auth_block(self):
+        widget = (ROOT / "BarWidget.qml").read_text()
+        match = re.search(r"function open\(\) \{([\s\S]*?)\n  \}", widget)
+        self.assertIsNotNone(match)
+        body = match.group(1)
+        self.assertIn("refreshFromTimer()", body)
+        self.assertNotIn(".refresh()", body)
+        self.assertEqual(widget.count("refreshFromTimer()"), 1)
+        self.assertIn("Qt.MiddleButton) root.refresh()", widget)
+        self.assertIn('text === "R") root.refresh()', widget)
+        self.assertIn('Refresh  (R)"; enabled: !root.checking && !root.paused; onClicked: root.refresh()', widget)
+        service = (ROOT / "Service.qml").read_text()
+        self.assertIn("function refresh(): void { root.refresh() }", service)
+
+    def test_no_property_change_signal_is_overridden(self):
+        service = (ROOT / "Service.qml").read_text()
+        properties = set(re.findall(r"property\s+\w+\s+(\w+)", service))
+        functions = set(re.findall(r"function\s+(\w+)\s*\(", service))
+        collisions = functions & {name + "Changed" for name in properties}
+        self.assertEqual(collisions, set())
+
+
+class AuthAndCacheHardeningTests(unittest.TestCase):
+    def _creds_file(self, directory: Path) -> Path:
+        path = directory / "creds.json"
+        df._write_private_json(path, {
+            "accountName": "caregiver@example.com",
+            "password": "secret-password",
+            "region": "us",
+        })
+        return path
+
+    def test_wrong_password_makes_one_auth_call(self):
+        calls = []
+
+        def fake(url, body, timeout=12.0, deadline_sec=20.0):
+            calls.append(url)
+            return None, "nope", "AccountPasswordInvalid"
+
+        creds = {
+            "accountName": "caregiver@example.com",
+            "password": "secret-password",
+            "applicationId": df.APP_ID,
+            "base": df.HOSTS["us"],
+            "region": "us",
+        }
+        output = io.StringIO()
+        with unittest.mock.patch.object(df, "http_json", side_effect=fake), \
+                unittest.mock.patch.object(df.sys, "stdout", output):
+            with self.assertRaises(SystemExit) as raised:
+                df.login(creds, "tag")
+        self.assertEqual(raised.exception.code, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("AuthenticatePublisherAccount", calls[0])
+        self.assertNotIn("ByName", calls[0])
+        payload = json.loads(output.getvalue())
+        self.assertTrue(payload["authRejected"])
+        self.assertEqual(payload["retryAfterSec"], 0)
+        self.assertNotIn("secret-password", payload["error"])
+
+    def test_null_session_is_auth_rejected(self):
+        def fake(url, body, timeout=12.0, deadline_sec=20.0):
+            if "ByName" in url:
+                return df.NULL_SESSION, None
+            return None, "down"
+
+        creds = {
+            "accountName": "caregiver@example.com",
+            "password": "secret-password",
+            "applicationId": df.APP_ID,
+            "base": df.HOSTS["us"],
+            "region": "us",
+        }
+        output = io.StringIO()
+        with unittest.mock.patch.object(df, "http_json", side_effect=fake), \
+                unittest.mock.patch.object(df.sys, "stdout", output):
+            with self.assertRaises(SystemExit):
+                df.login(creds, "tag")
+        payload = json.loads(output.getvalue())
+        self.assertTrue(payload["authRejected"])
+
+    def test_null_account_id_does_not_try_by_name(self):
+        calls = []
+
+        def fake(url, body, timeout=12.0, deadline_sec=20.0):
+            calls.append(url)
+            return df.NULL_SESSION, None
+
+        creds = {
+            "accountName": "caregiver@example.com",
+            "password": "secret-password",
+            "applicationId": df.APP_ID,
+            "base": df.HOSTS["us"],
+            "region": "us",
+        }
+        output = io.StringIO()
+        with unittest.mock.patch.object(df, "http_json", side_effect=fake), \
+                unittest.mock.patch.object(df.sys, "stdout", output):
+            with self.assertRaises(SystemExit) as raised:
+                df.login(creds, "tag")
+        self.assertEqual(raised.exception.code, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("AuthenticatePublisherAccount", calls[0])
+        self.assertNotIn("ByName", calls[0])
+        self.assertTrue(json.loads(output.getvalue())["authRejected"])
+
+    def _assert_login_backs_off(self, response):
+        calls = []
+
+        def fake(url, body_sent, timeout=12.0, deadline_sec=20.0):
+            calls.append(url)
+            code = response.get("Code") if isinstance(response, dict) else None
+            return response, None, code
+
+        creds = {
+            "accountName": "caregiver@example.com",
+            "password": "secret-password",
+            "applicationId": df.APP_ID,
+            "base": df.HOSTS["us"],
+            "region": "us",
+        }
+        output = io.StringIO()
+        with unittest.mock.patch.object(df, "http_json", side_effect=fake), \
+                unittest.mock.patch.object(df.sys, "stdout", output):
+            with self.assertRaises(SystemExit) as raised:
+                df.login(creds, "tag")
+        self.assertEqual(raised.exception.code, 1)
+        payload = json.loads(output.getvalue())
+        self.assertFalse(payload.get("authRejected"))
+        self.assertEqual(payload["retryAfterSec"], df.LOGIN_BACKOFF_SEC)
+        self.assertTrue(payload["error"].startswith("Login failed"))
+        self.assertNotIn("retries are paused", payload["error"])
+        self.assertGreaterEqual(len(calls), 1)
+        return payload
+
+    def test_maintenance_html_backs_off_instead_of_blocking(self):
+        self._assert_login_backs_off("<html><body>Scheduled maintenance</body></html>")
+
+    def test_unexpected_json_backs_off_instead_of_blocking(self):
+        self._assert_login_backs_off({"status": "temporarily unavailable", "Code": "ServerBusy"})
+
+    def test_empty_tag_key_is_replaced(self):
+        data = {
+            "accountName": "caregiver@example.com",
+            "password": "secret-password",
+            "region": "us",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            previous = os.environ.get("XDG_CACHE_HOME")
+            os.environ["XDG_CACHE_HOME"] = tmp
+            try:
+                directory = Path(tmp) / "omarchy-dexcom"
+                directory.mkdir(mode=0o700)
+                key = directory / "tag.key"
+                key.write_bytes(b"")
+                os.chmod(key, 0o600)
+                tag = df.identity_source_tag(data)
+                self.assertEqual(len(tag), 64)
+                self.assertEqual(len(key.read_bytes()), 32)
+                self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+                guessed = hmac.new(b"", df._identity_material(data), hashlib.sha256).hexdigest()
+                self.assertNotEqual(tag, guessed)
+            finally:
+                if previous is None:
+                    os.environ.pop("XDG_CACHE_HOME", None)
+                else:
+                    os.environ["XDG_CACHE_HOME"] = previous
+
+    def test_stdin_path_times_out(self):
+        output = io.StringIO()
+        argv = ["dexcom_fetch.py", "--source-tag", "--credentials-stdin"]
+        with unittest.mock.patch.object(df.sys, "argv", argv), \
+                unittest.mock.patch.object(df.sys, "stdout", output), \
+                unittest.mock.patch.object(df.select, "select", return_value=([], [], [])):
+            with self.assertRaises(SystemExit) as raised:
+                df.main()
+        self.assertEqual(raised.exception.code, 2)
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["error"], "Credentials path was not provided")
+        self.assertEqual(payload["retryAfterSec"], 0)
+
+    def test_backoff_doubles_until_cap(self):
+        self.assertEqual([df.LOGIN_BACKOFF_SEC * (2 ** n) for n in range(5)], [90, 180, 360, 720, 1440])
+        self.assertLessEqual(90 * (2 ** 6), 1800 * 4)
+
+    def test_keyed_tag_is_not_plain_sha256_and_bad_key_is_unreadable(self):
+        data = {
+            "accountName": "caregiver@example.com",
+            "password": "secret-password",
+            "region": "us",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            previous = os.environ.get("XDG_CACHE_HOME")
+            os.environ["XDG_CACHE_HOME"] = tmp
+            tag = df.identity_source_tag(data)
+            plain = hashlib.sha256(df._identity_material(data)).hexdigest()
+            self.assertNotEqual(tag, plain)
+            key = df.cache_dir() / "tag.key"
+            self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(key.parent.stat().st_mode & 0o777, 0o700)
+            os.chmod(key, 0o644)
+            creds = Path(tmp) / "creds.json"
+            df._write_private_json(creds, data)
+            self.assertEqual(df.compute_source_tag(creds), "unreadable")
+            os.unlink(key)
+            os.symlink(creds, key)
+            self.assertEqual(df.compute_source_tag(creds), "unreadable")
+            if previous is None:
+                os.environ.pop("XDG_CACHE_HOME", None)
+            else:
+                os.environ["XDG_CACHE_HOME"] = previous
+
+    def test_credentials_changed_during_fetch_are_not_saved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            previous = os.environ.get("XDG_CACHE_HOME")
+            os.environ["XDG_CACHE_HOME"] = tmp
+            creds = Path(tmp) / "creds.json"
+            df._write_private_json(creds, {
+                "accountName": "caregiver@example.com",
+                "password": "secret-password",
+                "region": "us",
+            })
+            cache = Path(tmp) / "session.json"
+            tags = iter(["a" * 64, "b" * 64])
+            output = io.StringIO()
+            argv = ["dexcom_fetch.py", "--credentials", str(creds), "--session-cache", str(cache)]
+            with unittest.mock.patch.object(df, "compute_source_tag", side_effect=lambda _path: next(tags)), \
+                    unittest.mock.patch.object(df, "login", return_value="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"), \
+                    unittest.mock.patch.object(df, "read_glucose", return_value=([{"Value": 110, "Trend": "Flat", "WT": "Date(1700000000000)"}], None)), \
+                    unittest.mock.patch.object(df.sys, "argv", argv), \
+                    unittest.mock.patch.object(df.sys, "stdout", output):
+                with self.assertRaises(SystemExit) as raised:
+                    df.main()
+            self.assertEqual(raised.exception.code, 1)
+            payload = json.loads(output.getvalue())
+            self.assertEqual(payload["error"], "Credentials changed during fetch")
+            self.assertEqual(payload["sourceTag"], "b" * 64)
+            self.assertFalse(cache.exists())
+            if previous is None:
+                os.environ.pop("XDG_CACHE_HOME", None)
+            else:
+                os.environ["XDG_CACHE_HOME"] = previous
+
+    def test_loose_cache_still_produces_one_json_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            previous = os.environ.get("XDG_CACHE_HOME")
+            os.environ["XDG_CACHE_HOME"] = tmp
+            creds = Path(tmp) / "creds.json"
+            df._write_private_json(creds, {
+                "accountName": "caregiver@example.com",
+                "password": "secret-password",
+                "region": "us",
+            })
+            cache = Path(tmp) / "session.json"
+            cache.write_text('{"sessionId":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","sourceTag":"stale"}')
+            os.chmod(cache, 0o644)
+            output = io.StringIO()
+            argv = ["dexcom_fetch.py", "--credentials", str(creds), "--session-cache", str(cache)]
+            with unittest.mock.patch.object(df, "login", return_value="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"), \
+                    unittest.mock.patch.object(df, "read_glucose", return_value=([{"Value": 110, "Trend": "Flat", "WT": "Date(1700000000000)"}], None)), \
+                    unittest.mock.patch.object(df.sys, "argv", argv), \
+                    unittest.mock.patch.object(df.sys, "stdout", output):
+                with self.assertRaises(SystemExit) as raised:
+                    df.main()
+            self.assertEqual(raised.exception.code, 0)
+            lines = [line for line in output.getvalue().splitlines() if line.strip()]
+            self.assertEqual(len(lines), 1)
+            self.assertTrue(json.loads(lines[0])["ok"])
+            self.assertNotIn("secret-password", lines[0])
+            if previous is None:
+                os.environ.pop("XDG_CACHE_HOME", None)
+            else:
+                os.environ["XDG_CACHE_HOME"] = previous
+
+    def test_redacts_short_secrets_and_json_escapes(self):
+        secret = 'a"b'
+        message = "saw " + secret + " and " + json.dumps(secret)
+        redacted = df._redact(message, secret)
+        self.assertNotIn(secret, redacted)
+        self.assertNotIn(json.dumps(secret)[1:-1], redacted)
+        self.assertNotIn("abc", df._redact("prefix abc ABC suffix", "AbC").lower())
+
+    def test_emit_caps_a_huge_payload_to_one_line(self):
+        output = io.StringIO()
+        with unittest.mock.patch.object(df.sys, "stdout", output):
+            with self.assertRaises(SystemExit) as raised:
+                df.emit({"ok": True, "blob": "x" * (df.MAX_EMIT_BYTES + 1)})
+        self.assertEqual(raised.exception.code, 1)
+        lines = [line for line in output.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0])["error"], "Fetch response too large")
+        self.assertLess(len(lines[0]), 200)
+
+    def test_credentials_path_is_read_from_stdin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            previous = os.environ.get("XDG_CACHE_HOME")
+            os.environ["XDG_CACHE_HOME"] = tmp
+            try:
+                creds = Path(tmp) / "hidden-name.json"
+                df._write_private_json(creds, {
+                    "accountName": "caregiver@example.com",
+                    "password": "secret-password",
+                    "region": "us",
+                })
+
+                class Stdin:
+                    buffer = io.BytesIO((str(creds) + "\n").encode())
+
+                output = io.StringIO()
+                argv = ["dexcom_fetch.py", "--source-tag", "--credentials-stdin"]
+                with unittest.mock.patch.object(df.sys, "argv", argv), \
+                        unittest.mock.patch.object(df.sys, "stdin", Stdin()), \
+                        unittest.mock.patch.object(df.sys, "stdout", output):
+                    with self.assertRaises(SystemExit) as raised:
+                        df.main()
+                self.assertEqual(raised.exception.code, 0)
+                payload = json.loads(output.getvalue())
+                self.assertEqual(len(payload["sourceTag"]), 64)
+                self.assertNotIn(str(creds), " ".join(argv))
+                self.assertNotEqual(
+                    payload["sourceTag"],
+                    hashlib.sha256(df._identity_material({
+                        "accountName": "caregiver@example.com",
+                        "password": "secret-password",
+                        "region": "us",
+                    })).hexdigest(),
+                )
+            finally:
+                if previous is None:
+                    os.environ.pop("XDG_CACHE_HOME", None)
+                else:
+                    os.environ["XDG_CACHE_HOME"] = previous
 
 
 if __name__ == "__main__":

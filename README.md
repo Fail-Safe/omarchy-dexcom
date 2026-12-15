@@ -43,6 +43,12 @@ cp ~/.config/omarchy/plugins/failsafe.dexcom/dexcom-share.example.json ~/.config
 chmod 600 ~/.config/omarchy/dexcom-share.json
 ```
 
+Or create it in one step with `install -m 600`:
+
+```sh
+install -m 600 ~/.config/omarchy/plugins/failsafe.dexcom/dexcom-share.example.json ~/.config/omarchy/dexcom-share.json
+```
+
 Then open this file in any text editor:
 
 `~/.config/omarchy/dexcom-share.json`
@@ -60,7 +66,7 @@ It looks like below. Don't feel overwhelmed by the curly braces (sometimes refer
 - Use the same Share login you use to follow readings
 - Set `"region"` to `"us"` if you are in the United States, or `"ous"` if you are outside the US
 - Save the file
-- Leave the file permissions alone (`chmod 600` keeps it private to you)
+- Leave the file permissions alone (`chmod 600` keeps it private to you). The file must be a regular file you own, not a symlink, and not readable by anyone else.
 
 ### 3. Wait a moment
 
@@ -86,9 +92,17 @@ Dexcom Share sends a new reading about every 5 minutes. The newest one counts as
 - **Older than 15 minutes:** the bar chip turns gray and says `stale`. The panel still shows the last number, labeled `Stale · <age> ago`. Those readings stay on the chart.
 - **No timestamp, or a timestamp in the future:** the bar shows `--` and the panel says **Unavailable**. Older readings that did have a real time stay on the chart. The widget does not invent a clock time.
 
-The age is checked about every 15 seconds, so a reading can turn stale between refreshes.
+The age is checked about every 15 seconds, even if refresh is set as high as 10 minutes. A reading cannot stay green after it is 15 minutes old, and a newer reading is not marked stale early.
 
-Changing the credentials file, or the account inside it (username, password, or region), clears the reading, chart, and error from the previous account. A fetch that was already running is dropped, so its result is not shown as the new account.
+Changing the credentials file, or the account inside it (username, password, region, application id, or account id), clears the reading and chart from the previous account. A fetch already running for the old account is dropped. Saving the same account again does not clear it. If a fetch fails for the same account, the last reading and chart stay up, the chip turns gray, and the panel shows the error.
+
+The desktop shell never reads the password. A small helper reads the private credentials file and Share responses. The shell only receives a source tag and glucose readings. The password is not put on the command line or in the environment; the helper is told the file path on its standard input. Share requests go to Dexcom over HTTPS and are not followed off HTTPS.
+
+**What leaves this computer.** Glucose requests go to Dexcom Share (`share2.dexcom.com` or `shareous1.dexcom.com`) over HTTPS. The username and password are sent only to Dexcom, inside that helper. They are not shown in the panel.
+
+**What is stored.** The credentials file stays on this computer, mode `600`. A private cache holds a Dexcom session id, the account name, and a source tag. It does not hold the password. The tag is an HMAC that cannot be checked without a `0600` key in that cache.
+
+**Login retries.** A wrong username or password is sent once. Further automatic fetches pause until the credentials file changes, so the account is not locked by retries. Opening the panel does not try again. You can still middle-click the widget, press Refresh or R in the panel, or run `omarchy-shell failsafe.dexcom refresh`, to try once. Other login failures wait 90 seconds, then 180, then 360, up to 30 minutes. A successful fetch clears that wait. `python3` must be installed.
 
 ## Common settings
 
@@ -147,7 +161,7 @@ Run the `glucoseUnit mmol/L` command in [Common settings](#common-settings) agai
 
 ## Important safety note
 
-**Not a medical device.** For informational monitoring only — do **not** use this for treatment decisions. Always follow your clinician’s guidance and your CGM / pump’s own alerts.
+**Not a medical device.** For informational monitoring only — do **not** use this for treatment decisions. Readings can be delayed or missing. Always follow your clinician’s guidance and your CGM / pump’s own alerts.
 
 **Not affiliated with Dexcom, Inc.** Dexcom® and Dexcom Share® are trademarks of their respective owners.
 

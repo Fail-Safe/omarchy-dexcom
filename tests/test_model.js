@@ -26,6 +26,13 @@ function assertEq(actual, expected, message) {
 
 // Trends / display labels
 assertEq(context.trendName(null), "None", "null trend")
+assertEq(context.trendName(0), "None", "numeric none")
+assertEq(context.trendName("none"), "None", "none word")
+assertEq(context.trendName("NONE"), "None", "NONE word")
+assertEq(context.retryDelaySec(0), 90, "first login backoff")
+assertEq(context.retryDelaySec(1), 180, "backoff doubles")
+assertEq(context.retryDelaySec(2), 360, "backoff doubles again")
+assertEq(context.retryDelaySec(10), 1800, "backoff cap")
 assertEq(context.trendName(""), "None", "empty trend")
 assertEq(context.trendName(4), "Steady", "numeric Flat/Steady")
 assertEq(context.trendName("4"), "Steady", "string numeric Flat/Steady")
@@ -38,6 +45,8 @@ assertEq(context.trendName("SingleDown"), "Single-Down", "SingleDown label")
 assertEq(context.trendName("NotComputable"), "Not Computable", "NotComputable label")
 assertEq(context.trendName("RateOutOfRange"), "Rate Out-of-Range", "RateOutOfRange label")
 assertEq(context.trendArrow("Flat"), "→", "Flat arrow")
+assertEq(context.trendArrow(0), "", "zero trend has no arrow")
+assertEq(context.trendArrow("none"), "", "none trend has no arrow")
 assertEq(context.trendArrow(3), "↗", "FortyFiveUp arrow")
 assertEq(context.trendArrow("Double-Up"), "⇈", "Double-Up arrow")
 assertEq(context.trendArrow("unknown-trend"), "", "unknown arrow")
@@ -195,58 +204,17 @@ assertEq(context.readingState(now + 60, now), "live", "within-tolerance future i
 assertEq(context.readingState(now + 300, now), "live", "300s ahead is still inside tolerance")
 assertEq(context.ageSeconds(now + 3600, now), -1, "one hour ahead is unknown")
 assertEq(context.readingState(now + 3600, now), "unknown", "one hour ahead is unavailable")
-
-const sameAccount = JSON.stringify({
-  accountName: "caregiver@example.com",
-  password: "secret-password",
-  region: "us",
-})
-const sameAccountAgain = JSON.stringify({
-  username: "caregiver@example.com",
-  password: "secret-password",
-  region: "US",
-})
+assertEq(context.displayLevel("ok", "live", "fetch failed", false), "unknown", "error grays a fresh reading")
+assertEq(context.displayLevel("ok", "live", "fetch failed", true), "ok", "in-flight fetch keeps the previous color")
+assertEq(context.displayLevel("ok", "live", "", false), "ok", "no error stays live")
 assertEq(
-  context.sourceFingerprint(sameAccount),
-  context.sourceFingerprint(sameAccountAgain),
-  "same account re-saved is the same source"
+  context.readingStatusMessage(140, "140 mg/dL", "1h ago", "stale", false, false, "Glucose fetch failed"),
+  "Glucose fetch failed",
+  "error stays visible when history is kept"
 )
 assert(
-  context.sourceFingerprint(sameAccount) !== context.sourceFingerprint(JSON.stringify({
-    accountName: "caregiver@example.com",
-    password: "other-password",
-    region: "us",
-  })),
-  "password change is a new source"
-)
-assert(
-  context.sourceFingerprint(sameAccount) !== context.sourceFingerprint(JSON.stringify({
-    accountName: "caregiver@example.com",
-    password: "secret-password",
-    region: "ous",
-  })),
-  "region change is a new source"
-)
-assert(
-  context.sourceFingerprint(sameAccount) !== context.sourceFingerprint(JSON.stringify({
-    accountName: "other@example.com",
-    password: "secret-password",
-    region: "us",
-  })),
-  "username change is a new source"
-)
-assert(
-  context.sourceFingerprint(sameAccount) !== context.sourceFingerprint(JSON.stringify({
-    accountName: "caregiver@example.com",
-    password: "secret-password",
-    region: "us",
-    accountId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-  })),
-  "account id change is a new source"
-)
-assert(
-  context.sourceFingerprint(sameAccount).indexOf("secret-password") < 0,
-  "fingerprint does not contain the password"
+  context.readingStatusIsError(140, "stale", false, false, "Glucose fetch failed"),
+  "kept stale reading with an error is an error"
 )
 assertEq(context.readingBadgeText(108, "mg/dL", "→", context.readingState(now + 3600, now)), "--", "future badge")
 assertEq(context.readingState(now - 10, 0), "unknown", "a stopped clock is not fresh")
@@ -384,5 +352,80 @@ assertEq(
   "offline, error=fetch process failed to start",
   "failed start status"
 )
+
+function pxPerChar(text) {
+  return String(text).length * 6
+}
+function fixedWidth(width) {
+  return function() { return width }
+}
+function axisCandidates(plan) {
+  return plan.ticks.filter(function(tick) { return tick.labelWidth > 0 })
+}
+var axisGap = 6
+var axisPlot = 360
+// 4:20 in the runtime zone, so the previous local hour is 20 minutes back
+// whether or not that zone is a whole number of hours from UTC.
+var axisNow = Math.floor(new Date(2026, 0, 15, 4, 20, 0, 0).getTime() / 1000)
+
+var plan4 = context.chartTimeAxis(axisNow, 4, axisPlot, pxPerChar, axisGap)
+var hours4 = axisCandidates(plan4)
+assert(hours4.length >= 2, "4h window has hour labels")
+assertEq(hours4[hours4.length - 1].labeled, false, "hour just before Now is hidden at :20")
+assertEq(hours4[hours4.length - 2].labeled, true, "the previous hour still fits")
+assert(
+  plan4.ticks.some(function(tick) {
+    return new Date(tick.epochSec * 1000).getMinutes() !== 0 && !tick.labeled
+  }),
+  "4h half-hour ticks are marks only"
+)
+
+var plan4NarrowType = context.chartTimeAxis(axisNow, 4, axisPlot, function(text) {
+  return String(text).length
+}, axisGap)
+var hours4Tiny = axisCandidates(plan4NarrowType)
+assertEq(hours4Tiny[hours4Tiny.length - 1].labeled, true, "the same :20 tick fits when the glyphs are narrow")
+
+var plan4Left = context.chartTimeAxis(axisNow, 4, 200, fixedWidth(90), axisGap)
+var hours4Left = axisCandidates(plan4Left)
+assertEq(hours4Left[0].labeled, false, "4h label that crosses the left edge is hidden")
+assert(
+  hours4Left.every(function(tick) {
+    return tick.labeled === context.chartLabelFits(tick.x, tick.labelWidth, 200, 90, axisGap)
+  }),
+  "4h labels follow the measured boxes"
+)
+
+function assertWindowUsesWidths(spanHours, plotW) {
+  var plan = context.chartTimeAxis(axisNow, spanHours, plotW, fixedWidth(70), axisGap)
+  var cadence = axisCandidates(plan)
+  assert(cadence.length >= 2, spanHours + "h has more than one clock label")
+  assert(cadence.some(function(tick) { return !tick.labeled }), spanHours + "h hides a label that would overlap")
+  assert(cadence.some(function(tick) { return tick.labeled }), spanHours + "h keeps a label that fits")
+  assert(
+    cadence.every(function(tick) {
+      return tick.labeled === context.chartLabelFits(tick.x, tick.labelWidth, plotW, 70, axisGap)
+    }),
+    spanHours + "h placement matches measured widths"
+  )
+  assert(
+    plan.ticks.some(function(tick) { return tick.labelWidth === 0 && !tick.labeled }),
+    spanHours + "h does not label every tick"
+  )
+}
+assertWindowUsesWidths(12, 400)
+assertWindowUsesWidths(24, 480)
+
+var plan1 = context.chartTimeAxis(axisNow, 1, 400, pxPerChar, axisGap)
+assertEq(plan1.leftText, "1h ago", "1h window keeps the left label")
+assertEq(plan1.nowText, "now", "1h window keeps Now")
+assertEq(plan1.ticks.length, 0, "1h window has no hour ticks")
+var plan1Narrow = context.chartTimeAxis(axisNow, 1, 40, pxPerChar, axisGap)
+assertEq(plan1Narrow.leftText, "", "1h left label yields when it would cover Now")
+assertEq(plan1Narrow.nowText, "now", "Now stays on a narrow 1h chart")
+
+assert(!context.chartLabelFits(340, 48, 360, 24, 6), "label box overlaps Now")
+assert(context.chartLabelFits(180, 48, 360, 24, 6), "label box in the middle fits")
+assert(!context.chartLabelFits(10, 48, 360, 24, 6), "label box crosses the left edge")
 
 console.log("DexcomModel tests passed")
