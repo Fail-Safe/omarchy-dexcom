@@ -1187,3 +1187,174 @@ ShellRoot {
             self.assertEqual(result.returncode, 0, output)
             self.assertIn("DEXCOM_NO_PYTHON_PASSED", output)
             self.assertNotIn("DEXCOM_NO_PYTHON_FAILED", output)
+
+    def test_rejected_login_is_not_retried_by_reattach_or_rewrite(self):
+        qml = r'''import QtQuick
+import Quickshell
+import Quickshell.Io
+import PLUGIN as Dexcom
+ShellRoot {
+    id: root
+    readonly property var service: Dexcom.Service
+    readonly property string credsPath: CREDS
+    property var widget: null
+    property int stage: 0
+    property int ticks: 0
+    property int mark: 0
+    property int generation: 0
+    FileView { id: counts; path: COUNTS; blockAllReads: true }
+    Component {
+        id: consumer
+        QtObject {
+            Component.onCompleted: Dexcom.Service.attachWidget()
+            Component.onDestruction: if (Dexcom.Service) Dexcom.Service.detachWidget()
+        }
+    }
+    Process { id: rewriter }
+    function started() {
+        counts.reload()
+        return JSON.parse(counts.text()).started
+    }
+    function rewrite(flag) {
+        rewriter.running = false
+        rewriter.command = ["python3", flag, credsPath]
+        rewriter.running = true
+    }
+    Component.onCompleted: {
+        service.settings = {glucoseUnit: "mg/dL", refreshIntervalSec: 600, credentialsPath: credsPath}
+        widget = consumer.createObject(root)
+    }
+    Timer {
+        interval: 40; repeat: true; running: true
+        onTriggered: {
+            root.ticks++
+            try {
+                if (ticks > 250) throw new Error("stage " + stage + " timed out, logins " + started())
+                if (stage === 0) {
+                    if (service.checking || service.lastError.indexOf("rejected") < 0) return
+                    if (started() !== 1) throw new Error("first login count " + started())
+                    if (service.authBlockedTag === "" || service.authBlockedTag !== service.sourceTag)
+                        throw new Error("rejection did not block the tag")
+                    widget.destroy()
+                    stage = 1
+                    ticks = 0
+                    return
+                }
+                if (stage === 1) {
+                    if (service.attachedWidgets !== 0) return
+                    widget = consumer.createObject(root)
+                    stage = 2
+                    ticks = 0
+                    return
+                }
+                if (stage === 2) {
+                    if (ticks < 20 || service.checking || sourceTagProcessBusy()) return
+                    if (started() !== 1) throw new Error("re-attach logged in again: " + started())
+                    generation = service.sourceGeneration
+                    rewrite("--rewrite-same")
+                    stage = 3
+                    ticks = 0
+                    return
+                }
+                if (stage === 3) {
+                    if (ticks < 25 || service.checking) return
+                    if (started() !== 1) throw new Error("same-content rewrite logged in again: " + started())
+                    if (service.sourceGeneration < generation) throw new Error("generation moved backwards")
+                    service.requestSourceTag()
+                    stage = 4
+                    ticks = 0
+                    return
+                }
+                if (stage === 4) {
+                    if (ticks < 20 || service.checking) return
+                    if (started() !== 1) throw new Error("probe retry logged in again: " + started())
+                    rewrite("--rewrite-other")
+                    stage = 5
+                    ticks = 0
+                    return
+                }
+                if (service.checking || started() < 2 || service.sourceTag !== "account-b") return
+                if (service.authBlockedTag !== "") throw new Error("tag change left the login blocked")
+                if (service.mgdl !== 130) throw new Error("new account reading " + service.mgdl)
+                console.warn("DEXCOM_LOGIN_ONCE_PASSED")
+                stop(); Qt.quit()
+            } catch (error) {
+                console.error("DEXCOM_LOGIN_ONCE_FAILED: " + error)
+                stop(); Qt.quit()
+            }
+        }
+    }
+    function sourceTagProcessBusy() { return false }
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="dexcom-once-") as tmp:
+            directory = Path(tmp)
+            counts = directory / "counts.json"
+            counts.write_text(json.dumps({"started": 0}))
+            creds = directory / "creds.json"
+            creds.write_text(json.dumps({
+                "accountName": "account-a",
+                "password": "secret-a-password",
+                "region": "us",
+            }))
+            bin_dir = directory / "bin"
+            bin_dir.mkdir()
+            helper = bin_dir / "python3"
+            helper.write_text("#!" + sys.executable + "\n" + r'''import json, os, sys, time
+from pathlib import Path
+if "--rewrite-same" in sys.argv or "--rewrite-other" in sys.argv:
+    path = sys.argv[-1]
+    if "--rewrite-other" in sys.argv:
+        data = {"accountName": "account-b", "password": "secret-b-password", "region": "us"}
+    else:
+        data = json.loads(Path(path).read_text())
+    pending = Path(path + ".swap")
+    pending.write_text(json.dumps(data))
+    os.replace(pending, path)
+    raise SystemExit(0)
+path = os.environ["DEXCOM_CREDS"]
+sys.stdin.readline(4096)
+if "--source-tag" in sys.argv:
+    tag = str(json.loads(Path(path).read_text()).get("accountName") or "missing")
+    print(json.dumps({"ok": True, "sourceTag": tag}))
+    raise SystemExit(0)
+sys.stdin.readline(4096)
+tag = str(json.loads(Path(path).read_text()).get("accountName") or "missing")
+count_path = Path(os.environ["DEXCOM_TEST_COUNTS"])
+counts = json.loads(count_path.read_text())
+counts["started"] = int(counts.get("started") or 0) + 1
+pending = count_path.with_suffix(".tmp")
+pending.write_text(json.dumps(counts))
+pending.replace(count_path)
+now = int(time.time())
+if tag == "account-b":
+    print(json.dumps({"ok": True, "mgdl": 130, "trend": "Flat", "ageSec": 0, "epochSec": now,
+        "sourceTag": tag, "stampedAt": tag, "history": [
+            {"epochSec": now, "mgdl": 130, "trend": "Flat", "ageSec": 0}]}))
+else:
+    print(json.dumps({"ok": False, "authRejected": True, "retryAfterSec": 0, "sourceTag": tag,
+        "error": "Dexcom rejected the username or password. Fix the credentials file; retries are paused to avoid locking the account."}))
+''')
+            helper.chmod(0o700)
+            config = directory / "shell.qml"
+            config.write_text(
+                qml.replace("PLUGIN", json.dumps(ROOT.as_uri()))
+                .replace("CREDS", json.dumps(str(creds)))
+                .replace("COUNTS", json.dumps(str(counts)))
+            )
+            env = {**os.environ, "QT_QPA_PLATFORM": "offscreen",
+                   "QT_QUICK_BACKEND": "software", "QT_QPA_PLATFORMTHEME": "",
+                   "WLR_BACKENDS": "headless",
+                   "XDG_RUNTIME_DIR": tmp, "XDG_CACHE_HOME": tmp,
+                   "XDG_STATE_HOME": tmp, "DEXCOM_TEST_COUNTS": str(counts),
+                   "DEXCOM_CREDS": str(creds),
+                   "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", "")}
+            try:
+                result = subprocess.run([shutil.which("qs"), "-p", str(config)],
+                                        capture_output=True, text=True, timeout=25, env=env)
+            except subprocess.TimeoutExpired as exc:
+                self.fail(f"Quickshell timed out: {exc.stdout!r} {exc.stderr!r}")
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("DEXCOM_LOGIN_ONCE_PASSED", output)
+            self.assertNotIn("DEXCOM_LOGIN_ONCE_FAILED", output)

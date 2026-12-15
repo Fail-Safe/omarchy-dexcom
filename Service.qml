@@ -167,9 +167,14 @@ Singleton {
 
   // Path changes drop the previous account before any probe returns. An
   // in-flight fetch or probe is orphaned: its exit cannot apply.
+  function bumpSourceGeneration() {
+    var next = Math.max(sourceGeneration, sourceEpoch) + 1
+    sourceGeneration = next
+    sourceEpoch = next
+  }
+
   function invalidateSource() {
-    sourceEpoch++
-    sourceGeneration = sourceEpoch
+    bumpSourceGeneration()
     sourceTag = ""
     fetchSourceTag = ""
     authBlockedTag = ""
@@ -222,8 +227,7 @@ Singleton {
     probeRetry.stop()
     awaitingCredentials = false
     if (!hadSource) return true
-    sourceGeneration++
-    sourceEpoch = sourceGeneration
+    bumpSourceGeneration()
     clearDisplayedReading()
     return true
   }
@@ -247,14 +251,14 @@ Singleton {
       return
     }
     restartAfterExit = false
-    refresh()
+    refreshFromTimer()
   }
 
   function settleStaleFetch() {
     var shouldRestart = restartAfterExit && attachedWidgets > 0 && !paused
     restartAfterExit = false
     checking = false
-    if (shouldRestart) Qt.callLater(root.refresh)
+    if (shouldRestart) Qt.callLater(root.refreshFromTimer)
   }
 
   function noteRetry(seconds) {
@@ -347,7 +351,7 @@ Singleton {
   function orphanFetchForFileChange() {
     // Same path, contents may have changed. Drop an in-flight fetch now.
     // The reading stays until the probe says the account is different.
-    sourceGeneration++
+    bumpSourceGeneration()
     fetchSerial++
     outputBuffer = ""
     errorBuffer = ""
@@ -378,7 +382,7 @@ Singleton {
       if (lastError.indexOf("Couldn't check the credentials") === 0 || lastError === "python3 not found")
         lastError = ""
       if (fetchProcess.running) restartAfterExit = true
-      else refresh()
+      else refreshFromTimer()
       return true
     }
     if (adoptSourceTag(tag)) restartGlucoseFetch()
@@ -452,7 +456,7 @@ Singleton {
     if (paused) {
       stopFetch()
     } else {
-      refresh()
+      refreshFromTimer()
     }
   }
 
@@ -468,10 +472,13 @@ Singleton {
   function applyFetchedResult(result) {
     // Only a probe adopts an identity. A fetch for a tag we no longer hold is dropped.
     if (!sourceTag || !result.sourceTag || result.sourceTag !== sourceTag) {
-      // A fetch never adopts an identity. Ask the probe which account is current.
+      // A fetch never adopts an identity. A mismatch is a failed attempt:
+      // back off, then ask the probe which account is current.
       checking = false
-      if (result.sourceTag && sourceTag && result.sourceTag !== sourceTag)
+      if (result.sourceTag && sourceTag && result.sourceTag !== sourceTag) {
+        noteFailureBackoff()
         requestSourceTag()
+      }
       return
     }
     checking = false
