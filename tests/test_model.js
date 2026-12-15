@@ -364,8 +364,9 @@ function axisCandidates(plan) {
 }
 var axisGap = 6
 var axisPlot = 360
-var axisHour = 1700000000 - (1700000000 % 3600)
-var axisNow = axisHour + 20 * 60
+// 4:20 in the runtime zone, so the previous local hour is 20 minutes back
+// whether or not that zone is a whole number of hours from UTC.
+var axisNow = Math.floor(new Date(2026, 0, 15, 4, 20, 0, 0).getTime() / 1000)
 
 var plan4 = context.chartTimeAxis(axisNow, 4, axisPlot, pxPerChar, axisGap)
 var hours4 = axisCandidates(plan4)
@@ -373,7 +374,9 @@ assert(hours4.length >= 2, "4h window has hour labels")
 assertEq(hours4[hours4.length - 1].labeled, false, "hour just before Now is hidden at :20")
 assertEq(hours4[hours4.length - 2].labeled, true, "the previous hour still fits")
 assert(
-  plan4.ticks.some(function(tick) { return tick.epochSec % 3600 !== 0 && !tick.labeled }),
+  plan4.ticks.some(function(tick) {
+    return new Date(tick.epochSec * 1000).getMinutes() !== 0 && !tick.labeled
+  }),
   "4h half-hour ticks are marks only"
 )
 

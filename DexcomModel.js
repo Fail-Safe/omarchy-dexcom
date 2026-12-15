@@ -413,10 +413,128 @@ function chartLabelFits(centerX, labelWidth, plotW, nowWidth, gap) {
   return left >= g && right + g <= plotW - nowW
 }
 
+function formatWallClock(hour, minute) {
+  var h = hour
+  var ampm = h >= 12 ? "PM" : "AM"
+  var hr = h % 12
+  if (hr === 0) hr = 12
+  var mm = minute < 10 ? "0" + minute : String(minute)
+  return hr + ":" + mm + " " + ampm
+}
+
+function addWallMinutes(wall, stepMin) {
+  var total = wall.h * 60 + wall.min + stepMin
+  var dayDelta = Math.floor(total / 1440)
+  total = ((total % 1440) + 1440) % 1440
+  var shifted = new Date(Date.UTC(wall.y, wall.m, wall.d + dayDelta))
+  return {
+    y: shifted.getUTCFullYear(),
+    m: shifted.getUTCMonth(),
+    d: shifted.getUTCDate(),
+    h: Math.floor(total / 60),
+    min: total % 60
+  }
+}
+
+// Local fields for an epoch. offsetMinutes(epochSec), when passed, is minutes
+// east of UTC at that instant (DST included). Otherwise the runtime zone is used.
+function wallFields(epochSec, offsetMinutes) {
+  if (typeof offsetMinutes === "function") {
+    var off = offsetMinutes(epochSec)
+    if (!isFinite(off)) off = 0
+    var shifted = new Date((epochSec + off * 60) * 1000)
+    return {
+      y: shifted.getUTCFullYear(),
+      m: shifted.getUTCMonth(),
+      d: shifted.getUTCDate(),
+      h: shifted.getUTCHours(),
+      min: shifted.getUTCMinutes(),
+      off: off
+    }
+  }
+  var d = new Date(epochSec * 1000)
+  return {
+    y: d.getFullYear(),
+    m: d.getMonth(),
+    d: d.getDate(),
+    h: d.getHours(),
+    min: d.getMinutes(),
+    off: -d.getTimezoneOffset()
+  }
+}
+
+// Epochs for a wall-clock time. A skipped DST hour yields none. A repeated
+// hour yields both instants, earlier first. No NaN entries.
+function epochsForWall(wall, offsetMinutes) {
+  var first
+  if (typeof offsetMinutes === "function") {
+    var utc = Math.floor(Date.UTC(wall.y, wall.m, wall.d, wall.h, wall.min, 0) / 1000)
+    var epoch = utc
+    for (var i = 0; i < 4; i++) {
+      var off = offsetMinutes(epoch)
+      if (!isFinite(off)) return []
+      epoch = utc - off * 60
+    }
+    var got = wallFields(epoch, offsetMinutes)
+    if (got.y !== wall.y || got.m !== wall.m || got.d !== wall.d || got.h !== wall.h || got.min !== wall.min)
+      return []
+    first = epoch
+  } else {
+    var built = new Date(wall.y, wall.m, wall.d, wall.h, wall.min, 0, 0)
+    if (!isFinite(built.getTime())) return []
+    if (built.getFullYear() !== wall.y || built.getMonth() !== wall.m || built.getDate() !== wall.d ||
+        built.getHours() !== wall.h || built.getMinutes() !== wall.min)
+      return []
+    first = Math.floor(built.getTime() / 1000)
+  }
+  if (!isFinite(first)) return []
+  var out = [first]
+  var twin = first + 3600
+  var again = wallFields(twin, offsetMinutes)
+  var here = wallFields(first, offsetMinutes)
+  if (again.y === wall.y && again.m === wall.m && again.d === wall.d &&
+      again.h === wall.h && again.min === wall.min && again.off !== here.off)
+    out.push(twin)
+  return out
+}
+
+function localTickEpochs(xMin, xMax, stepMin, offsetMinutes) {
+  var origin = wallFields(xMin, offsetMinutes)
+  var total = Math.floor((origin.h * 60 + origin.min) / stepMin) * stepMin
+  var wall = {
+    y: origin.y,
+    m: origin.m,
+    d: origin.d,
+    h: Math.floor(total / 60),
+    min: total % 60
+  }
+  var ticks = []
+  var seen = {}
+  for (var guard = 0; guard < 400; guard++) {
+    var epochs = epochsForWall(wall, offsetMinutes)
+    var earliest = epochs.length ? epochs[0] : NaN
+    if (isFinite(earliest) && earliest >= xMax) break
+    for (var i = 0; i < epochs.length; i++) {
+      var sec = epochs[i]
+      if (!isFinite(sec) || sec < xMin || sec >= xMax || seen[sec]) continue
+      seen[sec] = true
+      ticks.push(sec)
+    }
+    var next = addWallMinutes(wall, stepMin)
+    if (next.y === wall.y && next.m === wall.m && next.d === wall.d && next.h === wall.h && next.min === wall.min)
+      break
+    wall = next
+  }
+  ticks.sort(function(a, b) { return a - b })
+  return ticks
+}
+
 // Hour labels for the panel chart. x is plot-relative (0 at the left edge,
-// plotW at the right, where "now" is right-aligned). A tick is returned even
-// when its text is omitted, so the mark can still be drawn.
-function chartTimeAxis(nowSec, hours, plotW, measure, gap) {
+// plotW at the right, where "now" is right-aligned). Ticks sit on local
+// wall-clock hours (and half hours in the 4h window), not UTC hours.
+// offsetMinutes(epochSec) is optional and is minutes east of UTC; omit it to
+// use the runtime zone. A tick is returned even when its text is omitted.
+function chartTimeAxis(nowSec, hours, plotW, measure, gap, offsetMinutes) {
   var g = isFinite(gap) && gap >= 0 ? gap : CHART_AXIS_GAP
   var widthOf = function(text) {
     var n = measure(String(text))
@@ -441,22 +559,32 @@ function chartTimeAxis(nowSec, hours, plotW, measure, gap) {
       ticks: []
     }
   }
-  var stepSec = spanHours >= 12 ? 3600 : 1800
-  var labelEverySec = spanHours >= 24 ? 4 * 3600 : (spanHours >= 12 ? 3 * 3600 : 3600)
-  var firstTick = Math.ceil(xMin / stepSec) * stepSec
+  var stepMin = spanHours >= 12 ? 60 : 30
+  var labelEveryHours = spanHours >= 24 ? 4 : (spanHours >= 12 ? 3 : 1)
+  var epochs = localTickEpochs(xMin, xMax, stepMin, offsetMinutes)
   var ticks = []
-  for (var tx = firstTick; tx < xMax; tx += stepSec) {
+  var lastLabel = ""
+  var lastLabelEpoch = -1
+  for (var i = 0; i < epochs.length; i++) {
+    var tx = epochs[i]
+    var fields = wallFields(tx, offsetMinutes)
     var x = ((tx - xMin) / span) * plotW
-    var wantLabel = tx % labelEverySec === 0
-    var text = wantLabel ? formatClock(tx) : ""
-    var labelWidth = text ? widthOf(text) : 0
-    var labeled = wantLabel && text !== "" && chartLabelFits(x, labelWidth, plotW, nowWidth, g)
+    var wantLabel = fields.min === 0 && fields.h % labelEveryHours === 0
+    var clock = wantLabel ? formatWallClock(fields.h, fields.min) : ""
+    // The repeated hour of a fall-back is a second tick, not a second copy of the label.
+    var duplicate = wantLabel && clock === lastLabel && tx - lastLabelEpoch < 3 * 3600
+    var labelWidth = clock && !duplicate ? widthOf(clock) : 0
+    var labeled = wantLabel && !duplicate && clock !== "" && chartLabelFits(x, labelWidth, plotW, nowWidth, g)
+    if (labeled) {
+      lastLabel = clock
+      lastLabelEpoch = tx
+    }
     ticks.push({
       epochSec: tx,
       x: x,
-      text: labeled ? text : "",
+      text: labeled ? clock : "",
       labelWidth: labelWidth,
-      major: tx % 3600 === 0,
+      major: fields.min === 0,
       labeled: labeled
     })
   }
