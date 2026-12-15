@@ -156,6 +156,19 @@ def emit(payload: dict, code: int = 0) -> NoReturn:
     raise SystemExit(code)
 
 
+def _is_null_id(value: object) -> bool:
+    """Dexcom's explicit null account or session id.
+
+    A maintenance page or unexpected JSON is not this. Treating those as a
+    rejected password would pause monitoring until the credentials file changed.
+    """
+    if value is None:
+        return True
+    if isinstance(value, str) and value.strip().lower() == NULL_SESSION:
+        return True
+    return False
+
+
 def valid_session(session_id: object) -> TypeGuard[str]:
     if not isinstance(session_id, str):
         return False
@@ -475,13 +488,13 @@ def login(creds: dict, source_tag: str = "") -> str:
         "applicationId": creds["applicationId"],
     }
     data, error, code = _http(url, body)
-    if code in AUTH_REJECT_CODES:
+    if code in AUTH_REJECT_CODES or (not error and _is_null_id(data)):
         _emit_auth_rejected(creds, source_tag)
     if error:
         _emit_login_failure(creds, source_tag, error)
     session_id = data if isinstance(data, str) else None
     if not valid_session(session_id):
-        _emit_auth_rejected(creds, source_tag)
+        _emit_login_failure(creds, source_tag, error or "Unexpected login response")
     return session_id
 
 
@@ -495,9 +508,10 @@ def authenticate_account_id(creds: dict) -> str | None:
     data, error, code = _http(url, body)
     if code in AUTH_REJECT_CODES:
         raise AuthRejected(code or "")
-    # A null or invalid account id is Dexcom's answer, not a network failure.
-    # Do not fall through to ByName; that would be a second login attempt.
-    if not error and (not isinstance(data, str) or not valid_session(data)):
+    # Only the null UUID is a rejected account. HTML or unexpected JSON is a
+    # hiccup: the caller tries ByName, then backs off, and does not pause
+    # until the credentials file changes.
+    if not error and _is_null_id(data):
         raise AuthRejected(code or "")
     if error or not isinstance(data, str) or not valid_session(data):
         return None
@@ -513,7 +527,7 @@ def login_with_id(creds: dict, account_id: str) -> str | None:
     }
     data, error, code = _http(url, body)
     session_id = data if isinstance(data, str) else None
-    if code in AUTH_REJECT_CODES or (not error and not valid_session(session_id)):
+    if code in AUTH_REJECT_CODES or (not error and _is_null_id(data)):
         raise AuthRejected(code or "")
     if error or not valid_session(session_id):
         return None

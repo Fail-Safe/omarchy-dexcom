@@ -722,8 +722,10 @@ class PluginSurfaceTests(unittest.TestCase):
         body = match.group(1)
         self.assertIn("refreshFromTimer()", body)
         self.assertNotIn(".refresh()", body)
+        self.assertEqual(widget.count("refreshFromTimer()"), 1)
         self.assertIn("Qt.MiddleButton) root.refresh()", widget)
         self.assertIn('text === "R") root.refresh()', widget)
+        self.assertIn('Refresh  (R)"; enabled: !root.checking && !root.paused; onClicked: root.refresh()', widget)
         service = (ROOT / "Service.qml").read_text()
         self.assertIn("function refresh(): void { root.refresh() }", service)
 
@@ -818,6 +820,41 @@ class AuthAndCacheHardeningTests(unittest.TestCase):
         self.assertIn("AuthenticatePublisherAccount", calls[0])
         self.assertNotIn("ByName", calls[0])
         self.assertTrue(json.loads(output.getvalue())["authRejected"])
+
+    def _assert_login_backs_off(self, response):
+        calls = []
+
+        def fake(url, body_sent, timeout=12.0, deadline_sec=20.0):
+            calls.append(url)
+            code = response.get("Code") if isinstance(response, dict) else None
+            return response, None, code
+
+        creds = {
+            "accountName": "caregiver@example.com",
+            "password": "secret-password",
+            "applicationId": df.APP_ID,
+            "base": df.HOSTS["us"],
+            "region": "us",
+        }
+        output = io.StringIO()
+        with unittest.mock.patch.object(df, "http_json", side_effect=fake), \
+                unittest.mock.patch.object(df.sys, "stdout", output):
+            with self.assertRaises(SystemExit) as raised:
+                df.login(creds, "tag")
+        self.assertEqual(raised.exception.code, 1)
+        payload = json.loads(output.getvalue())
+        self.assertFalse(payload.get("authRejected"))
+        self.assertEqual(payload["retryAfterSec"], df.LOGIN_BACKOFF_SEC)
+        self.assertTrue(payload["error"].startswith("Login failed"))
+        self.assertNotIn("retries are paused", payload["error"])
+        self.assertGreaterEqual(len(calls), 1)
+        return payload
+
+    def test_maintenance_html_backs_off_instead_of_blocking(self):
+        self._assert_login_backs_off("<html><body>Scheduled maintenance</body></html>")
+
+    def test_unexpected_json_backs_off_instead_of_blocking(self):
+        self._assert_login_backs_off({"status": "temporarily unavailable", "Code": "ServerBusy"})
 
     def test_empty_tag_key_is_replaced(self):
         data = {

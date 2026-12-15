@@ -947,8 +947,9 @@ ShellRoot {
         counts.reload()
         return JSON.parse(counts.text()).started
     }
-    // The panel open path: show the panel, then refreshFromTimer().
+    // Opening the panel uses the timer path. Refresh and R try once.
     function openPanel() { service.refreshFromTimer() }
+    function pressRefresh() { service.refresh() }
     Component.onCompleted: {
         service.settings = {glucoseUnit: "mg/dL", refreshIntervalSec: 600}
         consumer.createObject(root)
@@ -971,7 +972,7 @@ ShellRoot {
                 if (stage === 1) {
                     if (ticks < 8) return
                     if (started() !== mark) throw new Error("opening the panel started a fetch")
-                    service.refresh()
+                    pressRefresh()
                     stage = 2
                     ticks = 0
                     return
@@ -1011,7 +1012,7 @@ pending = path.with_suffix(".tmp")
 pending.write_text(json.dumps(counts))
 pending.replace(path)
 now = int(time.time())
-print(json.dumps({"ok": true, "mgdl": 120, "trend": "Flat", "ageSec": 0, "epochSec": now,
+print(json.dumps({"ok": True, "mgdl": 120, "trend": "Flat", "ageSec": 0, "epochSec": now,
     "sourceTag": "fixture", "stampedAt": "fixture", "history": [
         {"epochSec": now, "mgdl": 120, "trend": "Flat", "ageSec": 0}]}))
 ''')

@@ -102,7 +102,7 @@ The desktop shell never reads the password. A small helper reads the private cre
 
 **What is stored.** The credentials file stays on this computer, mode `600`. A private cache holds a Dexcom session id, the account name, and a source tag. It does not hold the password. The tag is an HMAC that cannot be checked without a `0600` key in that cache.
 
-**Login retries.** A wrong username or password is sent once. Further automatic fetches pause until the credentials file changes, so the account is not locked by retries. Opening the panel does not try again. You can still middle-click the widget, press R in the panel, or run `omarchy-shell failsafe.dexcom refresh`, to try once. Other login failures wait 90 seconds, then 180, then 360, up to 30 minutes. A successful fetch clears that wait. `python3` must be installed.
+**Login retries.** A wrong username or password is sent once. Further automatic fetches pause until the credentials file changes, so the account is not locked by retries. Opening the panel does not try again. You can still middle-click the widget, press Refresh or R in the panel, or run `omarchy-shell failsafe.dexcom refresh`, to try once. Other login failures wait 90 seconds, then 180, then 360, up to 30 minutes. A successful fetch clears that wait. `python3` must be installed.
 
 ## Common settings
 

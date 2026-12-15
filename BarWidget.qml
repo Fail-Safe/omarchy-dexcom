@@ -533,7 +533,7 @@ BarWidget {
 
             RowLayout {
               Layout.fillWidth: true
-              Button { Layout.fillWidth: true; text: root.checking ? "Fetching…" : "Refresh  (R)"; enabled: !root.checking && !root.paused; onClicked: { if (root.service) root.service.refreshFromTimer() } }
+              Button { Layout.fillWidth: true; text: root.checking ? "Fetching…" : "Refresh  (R)"; enabled: !root.checking && !root.paused; onClicked: root.refresh() }
               Button { Layout.fillWidth: true; text: root.paused ? "Resume  (P)" : "Pause  (P)"; onClicked: root.togglePause() }
             }
 
