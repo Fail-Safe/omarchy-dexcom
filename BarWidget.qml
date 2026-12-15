@@ -55,12 +55,19 @@ BarWidget {
   onSettingsChanged: syncServiceSettings()
 
   function refresh() { if (service) service.refresh() }
+  property bool serviceAttached: false
   Component.onCompleted: {
     syncServiceSettings()
-    service.attachWidget()
+    if (service && !serviceAttached) {
+      service.attachWidget()
+      serviceAttached = true
+    }
   }
   Component.onDestruction: {
-    if (service) service.detachWidget()
+    if (service && serviceAttached) {
+      service.detachWidget()
+      serviceAttached = false
+    }
   }
 
   function togglePause() { if (service) service.togglePause() }

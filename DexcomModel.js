@@ -49,7 +49,9 @@ var TREND_NAMES = {
   "8": "Not Computable",
   "notcomputable": "Not Computable",
   "9": "Rate Out-of-Range",
-  "rateoutofrange": "Rate Out-of-Range"
+  "rateoutofrange": "Rate Out-of-Range",
+  "0": "None",
+  "none": "None"
 }
 
 var RANGE_HOURS = [1, 4, 12, 24]
@@ -186,6 +188,14 @@ function formatAge(seconds) {
 // reading is no longer current. Callers re-check this against the clock
 // between fetches. A missing timestamp is "unknown", never the current time.
 var STALE_AFTER_SEC = 15 * 60
+
+function retryDelaySec(streak) {
+  var step = parseInt(streak, 10)
+  if (!isFinite(step) || step < 0) step = 0
+  var delay = 90 * Math.pow(2, step)
+  if (delay > 1800) delay = 1800
+  return delay
+}
 // A Share clock a few minutes ahead of this machine is skew. Further ahead
 // is not a usable timestamp, so the reading is unknown rather than live.
 var FUTURE_TOLERANCE_SEC = 300
@@ -403,7 +413,8 @@ function parseFetchPayload(raw) {
       ok: false,
       error: (data && data.error) ? String(data.error) : "Fetch failed",
       sourceTag: data && data.sourceTag ? String(data.sourceTag) : "",
-      retryAfterSec: isFinite(retry) && retry > 0 ? retry : 0
+      retryAfterSec: isFinite(retry) && retry > 0 ? retry : 0,
+      authRejected: !!(data && data.authRejected === true)
     }
   }
   var mgdl = parseInt(data.mgdl, 10)

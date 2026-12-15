@@ -43,6 +43,12 @@ cp ~/.config/omarchy/plugins/failsafe.dexcom/dexcom-share.example.json ~/.config
 chmod 600 ~/.config/omarchy/dexcom-share.json
 ```
 
+Or create it in one step with `install -m 600`:
+
+```sh
+install -m 600 ~/.config/omarchy/plugins/failsafe.dexcom/dexcom-share.example.json ~/.config/omarchy/dexcom-share.json
+```
+
 Then open this file in any text editor:
 
 `~/.config/omarchy/dexcom-share.json`
@@ -90,7 +96,13 @@ The age is checked about every 15 seconds, even if refresh is set as high as 10 
 
 Changing the credentials file, or the account inside it (username, password, region, application id, or account id), clears the reading and chart from the previous account. A fetch already running for the old account is dropped. Saving the same account again does not clear it. If a fetch fails for the same account, the last reading and chart stay up, the chip turns gray, and the panel shows the error.
 
-The desktop shell never reads the password. A small helper reads the private credentials file and Share responses. The shell only receives a source tag and glucose readings. The password is not put on the command line or in the environment. Share requests go to Dexcom over HTTPS and are not followed off HTTPS. A failed login waits before trying again, so a short refresh interval does not hammer the account.
+The desktop shell never reads the password. A small helper reads the private credentials file and Share responses. The shell only receives a source tag and glucose readings. The password is not put on the command line or in the environment; the helper is told the file path on its standard input. Share requests go to Dexcom over HTTPS and are not followed off HTTPS.
+
+**What leaves this computer.** Glucose requests go to Dexcom Share (`share2.dexcom.com` or `shareous1.dexcom.com`) over HTTPS. The username and password are sent only to Dexcom, inside that helper. They are not shown in the panel.
+
+**What is stored.** The credentials file stays on this computer, mode `600`. A private cache holds a Dexcom session id, the account name, and a source tag. It does not hold the password. The tag is an HMAC that cannot be checked without a `0600` key in that cache.
+
+**Login retries.** A wrong username or password is sent once. Further automatic fetches pause until the credentials file changes, so the account is not locked by retries. You can still middle-click the widget, or run `omarchy-shell failsafe.dexcom refresh`, to try once. Other login failures wait 90 seconds, then 180, then 360, up to 30 minutes. A successful fetch clears that wait. `python3` must be installed.
 
 ## Common settings
 

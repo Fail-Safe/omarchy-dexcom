@@ -37,6 +37,8 @@ Singleton {
   property int fetchGeneration: 0
   property string sourceTag: ""
   property string fetchSourceTag: ""
+  property string authBlockedTag: ""
+  property int failureStreak: 0
   property bool restartAfterExit: false
   property string trackedPath: ""
   property double retryNotBefore: 0
@@ -45,10 +47,14 @@ Singleton {
   property bool probeRestart: false
   property bool probeCancel: false
   property string probeBuffer: ""
+  property string fetchStdin: ""
+  property string probeStdin: ""
 
   readonly property string pluginDir: Qt.resolvedUrl(".").toString().replace(/^file:\/\//, "").replace(/\/$/, "")
   readonly property string fetchScript: pluginDir + "/dexcom_fetch.py"
   readonly property string credentialsPath: effectiveCredentialsPath()
+  readonly property string watchPath: credentialsPath.indexOf("~/") === 0
+    ? Quickshell.env("HOME") + credentialsPath.slice(1) : credentialsPath
   readonly property string glucoseUnit: DexcomModel.normalizeUnit(setting("glucoseUnit", "mg/dL"))
   readonly property int intervalSec: boundedInt("refreshIntervalSec", 60, 30, 600)
   readonly property int lowMgdl: boundedInt("lowMgdl", 70, 40, 120)
@@ -74,16 +80,22 @@ Singleton {
       stopFetch()
       stopProbe()
     } else {
+      if (fetchProcess.running || checking) restartAfterExit = true
       requestSourceTag()
     }
   }
 
+  onReadingStateChanged: {
+    // One automatic retry when a reading ages out. Auth lockout and backoff still apply.
+    if (readingState === "stale") refreshFromTimer()
+  }
+
   function attachWidget() {
-    attachedWidgets++
+    attachedWidgets = Math.max(0, attachedWidgets + 1)
   }
 
   function detachWidget() {
-    attachedWidgets--
+    attachedWidgets = Math.max(0, attachedWidgets - 1)
   }
 
   function setting(name, fallback) {
@@ -131,6 +143,9 @@ Singleton {
     if (!tag || tag === sourceTag) return false
     var hadSource = sourceTag !== ""
     sourceTag = tag
+    retryNotBefore = 0
+    authBlockedTag = ""
+    failureStreak = 0
     if (!hadSource) return false
     sourceGeneration++
     clearDisplayedReading()
@@ -173,10 +188,23 @@ Singleton {
     if (until > retryNotBefore) retryNotBefore = until
   }
 
+  function noteFailureBackoff() {
+    var delay = DexcomModel.retryDelaySec(failureStreak)
+    failureStreak++
+    var until = Date.now() + delay * 1000
+    if (until > retryNotBefore) retryNotBefore = until
+  }
+
+  function refreshFromTimer() {
+    if (authBlockedTag !== "" && sourceTag === authBlockedTag) return
+    refresh()
+  }
+
   function requestSourceTag() {
     if (attachedWidgets === 0) return
     if (sourceTagProcess.running) {
       probeRestart = true
+      probeCancel = false
       sourceTagProcess.running = false
       return
     }
@@ -184,8 +212,13 @@ Singleton {
     probeRestart = false
     activeProbe = ++probeSerial
     probeBuffer = ""
-    sourceTagProcess.command = ["python3", fetchScript, "--source-tag"]
+    var line = credentialsPath + "\n"
+    probeStdin = line
+    sourceTagProcess.command = ["python3", fetchScript, "--source-tag", "--credentials-stdin"]
     sourceTagProcess.running = true
+    // onStarted writes again if this one lands before the process exists.
+    // The helper reads a single line, so a duplicate is ignored.
+    sourceTagProcess.write(line)
   }
 
   function stopProbe() {
@@ -237,12 +270,16 @@ Singleton {
     fetchSourceTag = sourceTag
     fetchProcess.command = [
       "python3", fetchScript,
+      "--credentials-stdin",
       "--minutes", "1440",
       "--max-count", "288"
     ]
     timedOut = false
     fetchWatchdog.restart()
+    var line = credentialsPath + "\n"
+    fetchStdin = line
     fetchProcess.running = true
+    fetchProcess.write(line)
   }
 
   function togglePause() {
@@ -279,7 +316,6 @@ Singleton {
   }
 
   function applyFetchedResult(result) {
-    if (result.retryAfterSec) noteRetry(result.retryAfterSec)
     if (result.sourceTag && result.sourceTag !== sourceTag) {
       if (sourceTag === "") {
         sourceTag = result.sourceTag
@@ -297,8 +333,17 @@ Singleton {
     checking = false
     if (paused) return
     touchClock()
+    if (result.retryAfterSec) noteRetry(result.retryAfterSec)
+    if (result.authRejected) {
+      authBlockedTag = result.sourceTag || sourceTag
+      lastError = result.error || "Dexcom rejected the username or password. Fix the credentials file; retries are paused to avoid locking the account."
+      checking = false
+      return
+    }
     if (result.ok) {
       retryNotBefore = 0
+      failureStreak = 0
+      authBlockedTag = ""
       mgdl = result.mgdl
       trend = result.trend
       arrow = result.arrow
@@ -309,16 +354,20 @@ Singleton {
     } else {
       // Same account: keep the last reading and history, and show the error.
       lastError = result.error || "Fetch failed"
+      if (String(result.error || "").indexOf("Login failed") === 0) noteFailureBackoff()
+      else if (result.retryAfterSec) noteRetry(result.retryAfterSec)
     }
   }
 
   Process {
     id: fetchProcess
-    environment: ({ DEXCOM_SHARE_CREDENTIALS: root.credentialsPath })
+    // Path is written to stdin. Qt 6.8 does not apply Process.environment.
+    stdinEnabled: true
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
         if (root.fetchOutputSerial !== root.fetchSerial) return
+        // Helper emit() also refuses payloads over 200000 bytes.
         var raw = String(text || "")
         root.outputTruncated = raw.length > 262144
         root.outputBuffer = raw.slice(0, 262144)
@@ -332,6 +381,11 @@ Singleton {
         root.errorTruncated = raw.length > 500
         root.errorBuffer = raw.trim().slice(0, 500)
       }
+    }
+    onStarted: {
+      if (root.fetchStdin === "") return
+      write(root.fetchStdin)
+      root.fetchStdin = ""
     }
     onExited: function(exitCode) {
       if (root.fetchOutputSerial !== root.fetchSerial) return
@@ -380,7 +434,7 @@ Singleton {
 
   Process {
     id: sourceTagProcess
-    environment: ({ DEXCOM_SHARE_CREDENTIALS: root.credentialsPath })
+    stdinEnabled: true
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -388,6 +442,11 @@ Singleton {
         if (raw.length > 4096) raw = ""
         root.probeBuffer = raw
       }
+    }
+    onStarted: {
+      if (root.probeStdin === "") return
+      write(root.probeStdin)
+      root.probeStdin = ""
     }
     onExited: function(exitCode) {
       var serial = root.activeProbe
@@ -426,21 +485,36 @@ Singleton {
     repeat: true
     running: root.attachedWidgets > 0 && !root.paused
     triggeredOnStart: true
-    onTriggered: root.refresh()
+    onTriggered: root.refreshFromTimer()
   }
 
   // The clock rechecks age so a 10-minute refresh cannot leave a 15-minute-old
-  // reading looking live. The same tick asks for a source tag, which replaces
-  // watching the credentials file from QML.
+  // reading looking live. Account changes are noticed by the file watcher, not here.
   Timer {
     interval: 15000
     repeat: true
     running: root.attachedWidgets > 0
     triggeredOnStart: true
-    onTriggered: {
-      root.touchClock()
-      root.requestSourceTag()
-    }
+    onTriggered: root.touchClock()
+  }
+
+  // Change notification only. preload is false and text() is never called, so
+  // the shell never opens or reads the credentials file. A change asks the
+  // bounded helper for a source tag.
+  FileView {
+    id: credentialsWatch
+    path: root.attachedWidgets > 0 ? root.watchPath : ""
+    preload: false
+    watchChanges: true
+    printErrors: false
+    onFileChanged: probeDebounce.restart()
+  }
+
+  Timer {
+    id: probeDebounce
+    interval: 250
+    repeat: false
+    onTriggered: root.requestSourceTag()
   }
 
   IpcHandler {
