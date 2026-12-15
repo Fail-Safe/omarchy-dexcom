@@ -72,7 +72,11 @@ BarWidget {
 
   function togglePause() { if (service) service.togglePause() }
   function setChartHours(hours) { if (service) service.setChartHours(hours) }
-  function open() { panel.controller.show(); refresh() }
+  function open() {
+    panel.controller.show()
+    // Viewing the panel is not a retry. A rejected login stays paused.
+    if (service) service.refreshFromTimer()
+  }
   function close() { panel.controller.hide() }
   function toggle() { opened ? close() : open() }
   function closeForPopoutSwitch() { close() }
@@ -529,7 +533,7 @@ BarWidget {
 
             RowLayout {
               Layout.fillWidth: true
-              Button { Layout.fillWidth: true; text: root.checking ? "Fetching…" : "Refresh  (R)"; enabled: !root.checking && !root.paused; onClicked: root.refresh() }
+              Button { Layout.fillWidth: true; text: root.checking ? "Fetching…" : "Refresh  (R)"; enabled: !root.checking && !root.paused; onClicked: { if (root.service) root.service.refreshFromTimer() } }
               Button { Layout.fillWidth: true; text: root.paused ? "Resume  (P)" : "Pause  (P)"; onClicked: root.togglePause() }
             }
 

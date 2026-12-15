@@ -42,7 +42,7 @@
         "label": "Glucose unit",
         "options": ["mg/dL", "mmol/L"],
         "defaultValue": "mg/dL",
-        "description": "Display unit for readings and chart labels. Threshold settings stay in mg/dL (÷18 for mmol/L)."
+        "description": "Display unit for readings and chart labels. Threshold settings stay in mg/dL (÷18.0156 for mmol/L)."
       },
       {
         "key": "lowMgdl",

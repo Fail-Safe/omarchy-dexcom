@@ -321,6 +321,7 @@ ShellRoot {
                 switch (stage) {
                 case 0:
                     if (service.checking || service.readingState !== "stale") return
+                    verify(started() === 1, "already-stale reading started another fetch")
                     verify(service.history.length === 2, "old history dropped")
                     verify(service.history[0].mgdl === 130 && service.history[1].mgdl === 140,
                         "old history values")
@@ -350,11 +351,14 @@ ShellRoot {
                     verify(service.displayLevel === "ok", "fresh level " + service.displayLevel)
                     verify(service.history.length === 1 && service.history[0].mgdl === 108, "fresh history")
                     verify(started() === 3, "fresh fetch count")
+                    var beforeStale = started()
                     service.clockSec = service.epochSec + 900
                     verify(service.readingState === "stale", "clock did not make the reading stale")
                     verify(service.badgeText === "stale", "aged badge " + service.badgeText)
                     verify(service.history.length === 1, "aging cleared history")
-                    verify(started() >= 3 && started() <= 4, "stale refresh ran more than once")
+                    service.clockSec = service.epochSec + 30
+                    service.clockSec = service.epochSec + 900
+                    verify(started() <= beforeStale + 1, "stale refresh ran more than once")
                     service.clockSec = service.epochSec + 30
                     verify(service.readingState === "live", "reading did not become live again")
                     verify(service.badgeText === "108 →", "restored badge " + service.badgeText)
@@ -428,7 +432,9 @@ print(json.dumps(payload))
             self.assertEqual(result.returncode, 0, output)
             self.assertIn("DEXCOM_FRESHNESS_PASSED", output)
             self.assertNotIn("DEXCOM_FRESHNESS_FAILED", output)
-            self.assertEqual(json.loads(counts.read_text())["started"], 3)
+            started = json.loads(counts.read_text())["started"]
+            self.assertGreaterEqual(started, 3)
+            self.assertLessEqual(started, 4)
 
     def test_source_change_discards_late_results(self):
         qml = r'''import QtQuick
@@ -810,6 +816,16 @@ ShellRoot {
         counts.reload()
         return JSON.parse(counts.text()).started
     }
+    function recreateAfterDetach() {
+        if (stage !== 1) return
+        if (service.attachedWidgets !== 0) {
+            Qt.callLater(root.recreateAfterDetach)
+            return
+        }
+        widget = consumer.createObject(root)
+        stage = 2
+        ticks = 0
+    }
     Component.onCompleted: {
         service.settings = {glucoseUnit: "mg/dL", refreshIntervalSec: 600, credentialsPath: pathA}
         widget = consumer.createObject(root)
@@ -826,9 +842,13 @@ ShellRoot {
                     }
                     mark = started()
                     widget.destroy()
-                    widget = consumer.createObject(root)
                     stage = 1
                     ticks = 0
+                    Qt.callLater(root.recreateAfterDetach)
+                    return
+                }
+                if (stage === 1) {
+                    if (ticks > 50) throw new Error("widget did not detach")
                     return
                 }
                 if (started() > mark) {
@@ -902,3 +922,115 @@ print(json.dumps({"ok": True, "mgdl": 120, "trend": "Flat", "ageSec": 0, "epochS
             self.assertEqual(result.returncode, 0, output)
             self.assertIn("DEXCOM_REATTACH_PASSED", output)
             self.assertNotIn("DEXCOM_REATTACH_FAILED", output)
+
+    def test_auth_block_skips_panel_open_refresh(self):
+        qml = r'''import QtQuick
+import Quickshell
+import Quickshell.Io
+import PLUGIN as Dexcom
+ShellRoot {
+    id: root
+    readonly property var service: Dexcom.Service
+    property int stage: 0
+    property int ticks: 0
+    property int mark: 0
+    FileView { id: counts; path: COUNTS; blockAllReads: true }
+    Component {
+        id: consumer
+        QtObject {
+            readonly property var service: Dexcom.Service
+            Component.onCompleted: service.attachWidget()
+            Component.onDestruction: if (service) service.detachWidget()
+        }
+    }
+    function started() {
+        counts.reload()
+        return JSON.parse(counts.text()).started
+    }
+    // The panel open path: show the panel, then refreshFromTimer().
+    function openPanel() { service.refreshFromTimer() }
+    Component.onCompleted: {
+        service.settings = {glucoseUnit: "mg/dL", refreshIntervalSec: 600}
+        consumer.createObject(root)
+    }
+    Timer {
+        interval: 40; repeat: true; running: true
+        onTriggered: {
+            root.ticks++
+            try {
+                if (ticks > 80) throw new Error("auth-block transition timed out")
+                if (stage === 0) {
+                    if (service.checking || service.mgdl < 0 || service.sourceTag === "") return
+                    service.authBlockedTag = service.sourceTag
+                    mark = started()
+                    openPanel()
+                    stage = 1
+                    ticks = 0
+                    return
+                }
+                if (stage === 1) {
+                    if (ticks < 8) return
+                    if (started() !== mark) throw new Error("opening the panel started a fetch")
+                    service.refresh()
+                    stage = 2
+                    ticks = 0
+                    return
+                }
+                if (started() > mark) {
+                    console.warn("DEXCOM_AUTH_BLOCK_PASSED")
+                    stop(); Qt.quit()
+                }
+            } catch (error) {
+                console.error("DEXCOM_AUTH_BLOCK_FAILED: " + error)
+                stop(); Qt.quit()
+            }
+        }
+    }
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="dexcom-auth-") as tmp:
+            directory = Path(tmp)
+            counts = directory / "counts.json"
+            counts.write_text(json.dumps({"started": 0}))
+            bin_dir = directory / "bin"
+            bin_dir.mkdir()
+            helper = bin_dir / "python3"
+            helper.write_text("#!" + sys.executable + "\n" + r'''import json, os, sys, time
+from pathlib import Path
+if "--source-tag" in sys.argv:
+    if "--credentials-stdin" in sys.argv:
+        sys.stdin.readline(4096)
+    print('{"ok":true,"sourceTag":"fixture"}')
+    raise SystemExit(0)
+if "--credentials-stdin" in sys.argv:
+    sys.stdin.readline(4096)
+path = Path(os.environ["DEXCOM_TEST_COUNTS"])
+counts = json.loads(path.read_text())
+counts["started"] = int(counts.get("started") or 0) + 1
+pending = path.with_suffix(".tmp")
+pending.write_text(json.dumps(counts))
+pending.replace(path)
+now = int(time.time())
+print(json.dumps({"ok": true, "mgdl": 120, "trend": "Flat", "ageSec": 0, "epochSec": now,
+    "sourceTag": "fixture", "stampedAt": "fixture", "history": [
+        {"epochSec": now, "mgdl": 120, "trend": "Flat", "ageSec": 0}]}))
+''')
+            helper.chmod(0o700)
+            config = directory / "shell.qml"
+            config.write_text(qml.replace("PLUGIN", json.dumps(ROOT.as_uri()))
+                              .replace("COUNTS", json.dumps(str(counts))))
+            env = {**os.environ, "QT_QPA_PLATFORM": "offscreen",
+                   "QT_QUICK_BACKEND": "software", "QT_QPA_PLATFORMTHEME": "",
+                   "WLR_BACKENDS": "headless",
+                   "XDG_RUNTIME_DIR": tmp, "XDG_CACHE_HOME": tmp,
+                   "XDG_STATE_HOME": tmp, "DEXCOM_TEST_COUNTS": str(counts),
+                   "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", "")}
+            try:
+                result = subprocess.run([shutil.which("qs"), "-p", str(config)],
+                                        capture_output=True, text=True, timeout=20, env=env)
+            except subprocess.TimeoutExpired as exc:
+                self.fail(f"Quickshell timed out: {exc.stdout!r} {exc.stderr!r}")
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("DEXCOM_AUTH_BLOCK_PASSED", output)
+            self.assertNotIn("DEXCOM_AUTH_BLOCK_FAILED", output)

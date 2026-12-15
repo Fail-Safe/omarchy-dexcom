@@ -46,6 +46,8 @@ Singleton {
   property int activeProbe: 0
   property bool probeRestart: false
   property bool probeCancel: false
+  property bool probeTimedOut: false
+  property int probeWatchdogMs: 20000
   property string probeBuffer: ""
   property string fetchStdin: ""
   property string probeStdin: ""
@@ -85,10 +87,12 @@ Singleton {
     }
   }
 
-  onReadingStateChanged: {
-    // One automatic retry when a reading ages out. Auth lockout and backoff still apply.
-    if (readingState === "stale") refreshFromTimer()
-  }
+  // Last state seen by the 15s clock. A fetch that arrives already stale updates
+  // the epoch, not this, so it does not start another fetch.
+  property string clockReadingState: ""
+  property int staleRefreshEpoch: -1
+  onEpochSecChanged: clockReadingState = readingState
+  onClockSecChanged: root.noteStaleFromClock()
 
   function attachWidget() {
     attachedWidgets = Math.max(0, attachedWidgets + 1)
@@ -117,6 +121,18 @@ Singleton {
 
   function touchClock() {
     clockSec = Math.floor(Date.now() / 1000)
+  }
+
+  // The clock, not a fetch result, moves a live reading to stale. One refresh
+  // per epoch, and auth lockout plus backoff still apply.
+  function noteStaleFromClock() {
+    var next = readingState
+    var previous = clockReadingState
+    clockReadingState = next
+    if (previous !== "live" || next !== "stale") return
+    if (epochSec < 0 || epochSec === staleRefreshEpoch) return
+    staleRefreshEpoch = epochSec
+    refreshFromTimer()
   }
 
   function clearDisplayedReading() {
@@ -214,7 +230,9 @@ Singleton {
     probeBuffer = ""
     var line = credentialsPath + "\n"
     probeStdin = line
+    probeTimedOut = false
     sourceTagProcess.command = ["python3", fetchScript, "--source-tag", "--credentials-stdin"]
+    probeWatchdog.restart()
     sourceTagProcess.running = true
     // onStarted writes again if this one lands before the process exists.
     // The helper reads a single line, so a duplicate is ignored.
@@ -223,6 +241,7 @@ Singleton {
 
   function stopProbe() {
     probeRestart = false
+    probeWatchdog.stop()
     if (sourceTagProcess.running) {
       probeCancel = true
       sourceTagProcess.running = false
@@ -449,16 +468,19 @@ Singleton {
       root.probeStdin = ""
     }
     onExited: function(exitCode) {
+      probeWatchdog.stop()
       var serial = root.activeProbe
       var restart = root.probeRestart
       var canceled = root.probeCancel
+      var timedOut = root.probeTimedOut
       root.probeRestart = false
       root.probeCancel = false
-      if (canceled) return
+      root.probeTimedOut = false
       if (restart) {
         root.requestSourceTag()
         return
       }
+      if (canceled || timedOut) return
       if (serial !== root.activeProbe) return
       root.applyProbe(root.probeBuffer)
       root.probeBuffer = ""
@@ -466,6 +488,17 @@ Singleton {
     onRunningChanged: {
       if (running) return
       // A failed probe start produces no tag. Leave the current source alone.
+    }
+  }
+
+  Timer {
+    id: probeWatchdog
+    interval: root.probeWatchdogMs
+    repeat: false
+    onTriggered: {
+      if (!sourceTagProcess.running) return
+      root.probeTimedOut = true
+      sourceTagProcess.running = false
     }
   }
 

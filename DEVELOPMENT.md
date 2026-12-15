@@ -62,7 +62,7 @@ omarchy bar set failsafe.dexcom refreshIntervalSec 60
 
 | Key | Default | Notes |
 |-----|---------|--------|
-| `glucoseUnit` | `mg/dL` | `mg/dL` or `mmol/L` — display only (÷ 18) |
+| `glucoseUnit` | `mg/dL` | `mg/dL` or `mmol/L` — display only (÷ 18.0156) |
 | `lowMgdl` | `70` | Low threshold, always mg/dL |
 | `highMgdl` | `180` | High threshold, always mg/dL |
 | `urgentLowMgdl` | `54` | Urgent low, always mg/dL |

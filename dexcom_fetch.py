@@ -9,6 +9,7 @@ import hmac
 import json
 import os
 import re
+import select
 import signal
 import stat
 import sys
@@ -134,6 +135,7 @@ _emit_guard = False
 _run_active = False
 MAX_EMIT_BYTES = 200_000
 MAX_STDIN_PATH = 4096
+STDIN_PATH_WAIT_SEC = 5.0
 
 
 def emit(payload: dict, code: int = 0) -> NoReturn:
@@ -493,6 +495,10 @@ def authenticate_account_id(creds: dict) -> str | None:
     data, error, code = _http(url, body)
     if code in AUTH_REJECT_CODES:
         raise AuthRejected(code or "")
+    # A null or invalid account id is Dexcom's answer, not a network failure.
+    # Do not fall through to ByName; that would be a second login attempt.
+    if not error and (not isinstance(data, str) or not valid_session(data)):
+        raise AuthRejected(code or "")
     if error or not isinstance(data, str) or not valid_session(data):
         return None
     return data
@@ -667,27 +673,71 @@ def _ensure_private_dir(path: Path) -> None:
         os.chmod(path, 0o700)
 
 
-def tag_key(directory: Path | None = None) -> bytes:
-    """Random per-user key for source tags, created once with O_EXCL|O_NOFOLLOW, mode 0600."""
-    directory = directory or cache_dir()
-    path = directory / "tag.key"
+def _read_tag_key(path: Path) -> bytes:
+    """Return a 32-byte key, or b'' when the file is missing or short.
+
+    A mode, owner, or symlink failure still raises. An empty or short file is
+    not a usable key: HMAC with b'' is guessable offline.
+    """
     try:
-        return _read_private_bytes(path, max_bytes=TAG_KEY_BYTES, label="Tag key")
+        raw = _read_private_bytes(path, max_bytes=TAG_KEY_BYTES, label="Tag key")
     except PrivateReadError as exc:
         if exc.tag != "missing":
             raise
-    _ensure_private_dir(directory)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        return b""
+    if len(raw) != TAG_KEY_BYTES:
+        return b""
+    return raw
+
+
+def _publish_tag_key(path: Path) -> None:
+    """Write 32 bytes to a 0600 temp file, then os.link() it into place.
+
+    link() fails if the destination exists, which is the O_EXCL behaviour.
+    The bytes are on disk before the name appears, so a crash cannot leave
+    an empty key at the final path.
+    """
+    _ensure_private_dir(path.parent)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tag.key.", dir=str(path.parent))
     try:
-        fd = os.open(path, flags, 0o600)
-    except FileExistsError:
-        return _read_private_bytes(path, max_bytes=TAG_KEY_BYTES, label="Tag key")
-    try:
-        os.write(fd, os.urandom(TAG_KEY_BYTES))
+        os.fchmod(fd, 0o600)
+        written = os.write(fd, os.urandom(TAG_KEY_BYTES))
+        if written != TAG_KEY_BYTES:
+            raise OSError("short tag key write")
         os.fsync(fd)
     finally:
         os.close(fd)
-    return _read_private_bytes(path, max_bytes=TAG_KEY_BYTES, label="Tag key")
+    try:
+        try:
+            os.link(tmp_name, path)
+        except FileExistsError:
+            pass
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+
+
+def tag_key(directory: Path | None = None) -> bytes:
+    """Random per-user key for source tags. Exactly 32 bytes, mode 0600."""
+    directory = directory or cache_dir()
+    path = directory / "tag.key"
+    raw = _read_tag_key(path)
+    if len(raw) == TAG_KEY_BYTES:
+        return raw
+    # Missing or short. A short file we could read is a regular file we own.
+    if path.exists() or path.is_symlink():
+        _unlink_regular_owned(path)
+    _publish_tag_key(path)
+    raw = _read_tag_key(path)
+    if len(raw) != TAG_KEY_BYTES:
+        _unlink_regular_owned(path)
+        _publish_tag_key(path)
+        raw = _read_tag_key(path)
+    if len(raw) != TAG_KEY_BYTES:
+        raise PrivateReadError("unreadable", "Tag key must be 32 bytes")
+    return raw
 
 
 def _identity_material(data: dict) -> bytes:
@@ -800,6 +850,27 @@ def _emit_failure(message: str, creds: dict | None, source_tag: str, code: int, 
     emit(payload, code)
 
 
+def _read_stdin_path() -> bytes:
+    """Read one credentials path from stdin, or fail after 5 seconds."""
+    buffer = sys.stdin.buffer
+    try:
+        readable, _, _ = select.select([buffer], [], [], STDIN_PATH_WAIT_SEC)
+    except (TypeError, ValueError, OSError):
+        # A non-file stdin (tests) cannot be waited on. Read it directly.
+        readable = [buffer]
+    if not readable:
+        emit(
+            {
+                "ok": False,
+                "error": "Credentials path was not provided",
+                "sourceTag": "unreadable",
+                "retryAfterSec": 0,
+            },
+            2,
+        )
+    return buffer.readline(MAX_STDIN_PATH + 1)
+
+
 def _run() -> None:
     parser = argparse.ArgumentParser(description="Fetch Dexcom Share glucose")
     parser.add_argument(
@@ -836,7 +907,7 @@ def _run() -> None:
     )
     args = parser.parse_args()
     if args.credentials_stdin:
-        line = sys.stdin.buffer.readline(MAX_STDIN_PATH + 1)
+        line = _read_stdin_path()
         if len(line) > MAX_STDIN_PATH or not line.strip():
             emit(
                 {

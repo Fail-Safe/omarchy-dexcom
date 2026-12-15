@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import importlib.util
 import io
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -18,7 +20,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = ROOT / "dexcom_fetch.py"
-os.environ.setdefault("XDG_CACHE_HOME", tempfile.mkdtemp(prefix="dexcom-xdg-"))
+_SAVED_XDG = os.environ.get("XDG_CACHE_HOME")
+_XDG_DIR = tempfile.mkdtemp(prefix="dexcom-xdg-")
+os.environ["XDG_CACHE_HOME"] = _XDG_DIR
+
+
+def tearDownModule():
+    if _SAVED_XDG is None:
+        os.environ.pop("XDG_CACHE_HOME", None)
+    else:
+        os.environ["XDG_CACHE_HOME"] = _SAVED_XDG
+    shutil.rmtree(_XDG_DIR, ignore_errors=True)
 
 
 def load_module():
@@ -699,6 +711,21 @@ class PluginSurfaceTests(unittest.TestCase):
         self.assertNotIn("DEXCOM_SHARE_CREDENTIALS", service)
         self.assertNotIn("environment:", service)
         self.assertIn("--credentials-stdin", service)
+        self.assertIn("id: probeWatchdog", service)
+        self.assertIn("probeWatchdog.restart()", service)
+        self.assertNotIn("onReadingStateChanged", service)
+
+    def test_panel_open_does_not_bypass_auth_block(self):
+        widget = (ROOT / "BarWidget.qml").read_text()
+        match = re.search(r"function open\(\) \{([\s\S]*?)\n  \}", widget)
+        self.assertIsNotNone(match)
+        body = match.group(1)
+        self.assertIn("refreshFromTimer()", body)
+        self.assertNotIn(".refresh()", body)
+        self.assertIn("Qt.MiddleButton) root.refresh()", widget)
+        self.assertIn('text === "R") root.refresh()', widget)
+        service = (ROOT / "Service.qml").read_text()
+        self.assertIn("function refresh(): void { root.refresh() }", service)
 
     def test_no_property_change_signal_is_overridden(self):
         service = (ROOT / "Service.qml").read_text()
@@ -767,6 +794,71 @@ class AuthAndCacheHardeningTests(unittest.TestCase):
         payload = json.loads(output.getvalue())
         self.assertTrue(payload["authRejected"])
 
+    def test_null_account_id_does_not_try_by_name(self):
+        calls = []
+
+        def fake(url, body, timeout=12.0, deadline_sec=20.0):
+            calls.append(url)
+            return df.NULL_SESSION, None
+
+        creds = {
+            "accountName": "caregiver@example.com",
+            "password": "secret-password",
+            "applicationId": df.APP_ID,
+            "base": df.HOSTS["us"],
+            "region": "us",
+        }
+        output = io.StringIO()
+        with unittest.mock.patch.object(df, "http_json", side_effect=fake), \
+                unittest.mock.patch.object(df.sys, "stdout", output):
+            with self.assertRaises(SystemExit) as raised:
+                df.login(creds, "tag")
+        self.assertEqual(raised.exception.code, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("AuthenticatePublisherAccount", calls[0])
+        self.assertNotIn("ByName", calls[0])
+        self.assertTrue(json.loads(output.getvalue())["authRejected"])
+
+    def test_empty_tag_key_is_replaced(self):
+        data = {
+            "accountName": "caregiver@example.com",
+            "password": "secret-password",
+            "region": "us",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            previous = os.environ.get("XDG_CACHE_HOME")
+            os.environ["XDG_CACHE_HOME"] = tmp
+            try:
+                directory = Path(tmp) / "omarchy-dexcom"
+                directory.mkdir(mode=0o700)
+                key = directory / "tag.key"
+                key.write_bytes(b"")
+                os.chmod(key, 0o600)
+                tag = df.identity_source_tag(data)
+                self.assertEqual(len(tag), 64)
+                self.assertEqual(len(key.read_bytes()), 32)
+                self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+                guessed = hmac.new(b"", df._identity_material(data), hashlib.sha256).hexdigest()
+                self.assertNotEqual(tag, guessed)
+            finally:
+                if previous is None:
+                    os.environ.pop("XDG_CACHE_HOME", None)
+                else:
+                    os.environ["XDG_CACHE_HOME"] = previous
+
+    def test_stdin_path_times_out(self):
+        output = io.StringIO()
+        argv = ["dexcom_fetch.py", "--source-tag", "--credentials-stdin"]
+        with unittest.mock.patch.object(df.sys, "argv", argv), \
+                unittest.mock.patch.object(df.sys, "stdout", output), \
+                unittest.mock.patch.object(df.select, "select", return_value=([], [], [])):
+            with self.assertRaises(SystemExit) as raised:
+                df.main()
+        self.assertEqual(raised.exception.code, 2)
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["error"], "Credentials path was not provided")
+        self.assertEqual(payload["retryAfterSec"], 0)
+
     def test_backoff_doubles_until_cap(self):
         self.assertEqual([df.LOGIN_BACKOFF_SEC * (2 ** n) for n in range(5)], [90, 180, 360, 720, 1440])
         self.assertLessEqual(90 * (2 ** 6), 1800 * 4)
@@ -800,6 +892,7 @@ class AuthAndCacheHardeningTests(unittest.TestCase):
 
     def test_credentials_changed_during_fetch_are_not_saved(self):
         with tempfile.TemporaryDirectory() as tmp:
+            previous = os.environ.get("XDG_CACHE_HOME")
             os.environ["XDG_CACHE_HOME"] = tmp
             creds = Path(tmp) / "creds.json"
             df._write_private_json(creds, {
@@ -823,9 +916,14 @@ class AuthAndCacheHardeningTests(unittest.TestCase):
             self.assertEqual(payload["error"], "Credentials changed during fetch")
             self.assertEqual(payload["sourceTag"], "b" * 64)
             self.assertFalse(cache.exists())
+            if previous is None:
+                os.environ.pop("XDG_CACHE_HOME", None)
+            else:
+                os.environ["XDG_CACHE_HOME"] = previous
 
     def test_loose_cache_still_produces_one_json_line(self):
         with tempfile.TemporaryDirectory() as tmp:
+            previous = os.environ.get("XDG_CACHE_HOME")
             os.environ["XDG_CACHE_HOME"] = tmp
             creds = Path(tmp) / "creds.json"
             df._write_private_json(creds, {
@@ -849,6 +947,10 @@ class AuthAndCacheHardeningTests(unittest.TestCase):
             self.assertEqual(len(lines), 1)
             self.assertTrue(json.loads(lines[0])["ok"])
             self.assertNotIn("secret-password", lines[0])
+            if previous is None:
+                os.environ.pop("XDG_CACHE_HOME", None)
+            else:
+                os.environ["XDG_CACHE_HOME"] = previous
 
     def test_redacts_short_secrets_and_json_escapes(self):
         secret = 'a"b'
