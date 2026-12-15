@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -52,6 +53,23 @@ READ_CHUNK_BYTES = 8192
 # A Share clock a few minutes ahead of this machine is skew, not a future
 # reading. Further ahead is not a usable timestamp.
 FUTURE_TOLERANCE_SEC = 300
+# Back off after a rejected login so a short refresh interval cannot lock the account.
+LOGIN_BACKOFF_SEC = 90
+NETWORK_BACKOFF_SEC = 30
+SOURCE_TAG_STATES = ("missing", "invalid", "too_large", "unreadable")
+
+
+class PrivateReadError(Exception):
+    def __init__(self, tag: str, message: str):
+        self.tag = tag
+        self.message = message
+        super().__init__(message)
+
+
+class CredentialError(Exception):
+    def __init__(self, message: str):
+        self.message = message
+        super().__init__(message)
 
 
 def _redact(message: str, *secrets: str) -> str:
@@ -89,35 +107,52 @@ def valid_session(session_id: object) -> TypeGuard[str]:
     return bool(SESSION_RE.match(session_id))
 
 
-def _read_private_file(path: Path, *, max_bytes: int, label: str) -> str:
-    """Open a private regular file with O_NOFOLLOW and validate ownership/mode/size."""
+def _read_private_bytes(path: Path, *, max_bytes: int, label: str) -> bytes:
+    """Open a private regular file with O_NOFOLLOW and validate ownership/mode/size.
+
+    Checks run on the opened descriptor so a swap after a path stat cannot
+    widen what is read. Failures raise PrivateReadError and do not include
+    file bytes.
+    """
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     try:
         fd = os.open(path, flags)
-    except FileNotFoundError:
-        emit({"ok": False, "error": f"{label} missing: {path}"}, 2)
+    except FileNotFoundError as exc:
+        raise PrivateReadError("missing", f"{label} missing") from exc
     except OSError as exc:
-        emit({"ok": False, "error": f"Cannot open {label}: {exc}"}, 2)
+        raise PrivateReadError("unreadable", f"Cannot open {label}") from exc
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
-            emit({"ok": False, "error": f"{label} must be a regular file"}, 2)
+            raise PrivateReadError("unreadable", f"{label} must be a regular file")
         if info.st_uid != os.getuid():
-            emit({"ok": False, "error": f"{label} must be owned by the current user"}, 2)
+            raise PrivateReadError("unreadable", f"{label} must be owned by the current user")
         if info.st_nlink != 1:
-            emit({"ok": False, "error": f"{label} must have exactly one hard link"}, 2)
+            raise PrivateReadError("unreadable", f"{label} must have exactly one hard link")
         if stat.S_IMODE(info.st_mode) & PRIVATE_MODE_MASK:
-            emit({"ok": False, "error": f"{label} must not be group/world accessible"}, 2)
+            raise PrivateReadError("unreadable", f"{label} must not be group/world accessible")
         if info.st_size > max_bytes:
-            emit({"ok": False, "error": f"{label} exceeds {max_bytes} byte limit"}, 2)
+            raise PrivateReadError("too_large", f"{label} exceeds {max_bytes} byte limit")
         raw = os.read(fd, max_bytes + 1)
         if len(raw) > max_bytes:
-            emit({"ok": False, "error": f"{label} exceeds {max_bytes} byte limit"}, 2)
+            raise PrivateReadError("too_large", f"{label} exceeds {max_bytes} byte limit")
     finally:
         os.close(fd)
-    return raw.decode("utf-8", errors="strict")
+    return raw
+
+
+def _read_private_file(path: Path, *, max_bytes: int, label: str) -> str:
+    """Read a private file or emit a non-zero JSON error without its contents."""
+    try:
+        raw = _read_private_bytes(path, max_bytes=max_bytes, label=label)
+    except PrivateReadError as exc:
+        emit({"ok": False, "error": exc.message}, 2)
+    try:
+        return raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        emit({"ok": False, "error": f"{label} is not valid UTF-8"}, 2)
 
 
 def _deadline_remaining(deadline: float) -> float:
@@ -180,7 +215,15 @@ def _read_limited(
 
 
 def _write_private_json(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    parent = path.parent
+    created = not parent.exists()
+    parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if created or parent.name == "omarchy-dexcom":
+            if parent.stat().st_uid == os.getuid():
+                os.chmod(parent, 0o700)
+    except OSError:
+        pass
     data = json.dumps(payload).encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
@@ -213,6 +256,7 @@ def load_credentials(path: Path) -> dict:
     password = str(data.get("password") or "")
     region = str(data.get("region") or "us").strip().lower()
     application_id = str(data.get("applicationId") or APP_ID).strip() or APP_ID
+    account_id = str(data.get("accountId") or "").strip()
     if not account or not password:
         emit({"ok": False, "error": "Credentials need accountName and password"}, 2)
     if account.lower() in PLACEHOLDER_ACCOUNTS or password.lower() in PLACEHOLDER_PASSWORDS:
@@ -230,6 +274,7 @@ def load_credentials(path: Path) -> dict:
         "password": password,
         "region": region,
         "applicationId": application_id,
+        "accountId": account_id,
         "base": HOSTS[region],
     }
 
@@ -314,6 +359,7 @@ def login(creds: dict) -> str:
                     creds.get("password", ""),
                     creds.get("accountName", ""),
                 ),
+                "retryAfterSec": LOGIN_BACKOFF_SEC,
             },
             1,
         )
@@ -406,7 +452,9 @@ def parse_stamp(entry: dict) -> tuple[int | None, int]:
         match = re.search(r"Date\((\d+)(?:[+-]\d{4})?\)", value)
         if not match:
             continue
-        stamped = int(match.group(1)) // 1000
+        number = int(match.group(1))
+        # Share sends UTC epoch milliseconds. A 10-digit value is already seconds.
+        stamped = number if number < 100_000_000_000 else number // 1000
         if stamped <= 0:
             continue
         # A future WT must not hide a usable ST or DT.
@@ -460,6 +508,13 @@ def normalize(entries: list) -> dict:
     stamped_points = [point for point in points if point["epochSec"] is not None]
     unstamped_points = [point for point in points if point["epochSec"] is None]
     stamped_points.sort(key=lambda item: item["epochSec"])
+    deduped: list[dict] = []
+    for point in stamped_points:
+        if deduped and deduped[-1]["epochSec"] == point["epochSec"]:
+            deduped[-1] = point
+        else:
+            deduped.append(point)
+    stamped_points = deduped
     if unstamped_points:
         return {
             "ok": True,
@@ -482,17 +537,49 @@ def normalize(entries: list) -> dict:
     }
 
 
+def identity_source_tag(data: dict) -> str:
+    """SHA-256 of the normalized Share identity. The password is an input, not an output."""
+    account = str(data.get("accountName") or data.get("username") or "").strip()
+    password = "" if data.get("password") is None else str(data.get("password"))
+    region = str(data.get("region") or "us").strip().lower()
+    application_id = str(data.get("applicationId") or APP_ID).strip() or APP_ID
+    account_id = str(data.get("accountId") or "").strip()
+    material = "\0".join([account, password, region, application_id, account_id])
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def compute_source_tag(path: Path) -> str:
+    """Classify a credentials file without returning its contents."""
+    try:
+        raw = _read_private_bytes(path, max_bytes=MAX_CREDENTIAL_BYTES, label="Credentials file")
+    except PrivateReadError as exc:
+        return exc.tag
+    try:
+        data = json.loads(raw.decode("utf-8", errors="strict"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return "invalid"
+    if not isinstance(data, dict):
+        return "invalid"
+    return identity_source_tag(data)
+
+
 def load_cached_session(cache_path: Path, creds: dict) -> str | None:
     if not cache_path.exists():
         return None
+    expected = identity_source_tag(creds)
     try:
         raw = _read_private_file(cache_path, max_bytes=MAX_CREDENTIAL_BYTES, label="Session cache")
         cached = json.loads(raw)
     except (SystemExit, UnicodeDecodeError, json.JSONDecodeError, TypeError, OSError):
         return None
+    if not isinstance(cached, dict) or cached.get("sourceTag") != expected:
+        try:
+            os.unlink(cache_path)
+        except OSError:
+            pass
+        return None
     if (
-        isinstance(cached, dict)
-        and cached.get("accountName") == creds["accountName"]
+        cached.get("accountName") == creds["accountName"]
         and cached.get("region") == creds["region"]
         and valid_session(str(cached.get("sessionId") or ""))
     ):
@@ -508,18 +595,33 @@ def save_cached_session(cache_path: Path, creds: dict, session_id: str) -> None:
                 "accountName": creds["accountName"],
                 "region": creds["region"],
                 "sessionId": session_id,
+                "sourceTag": identity_source_tag(creds),
             },
         )
     except OSError:
         pass
 
 
-def main() -> None:
+def _emit_failure(message: str, creds: dict | None, source_tag: str, code: int, *, login: bool) -> NoReturn:
+    secrets: list[str] = []
+    if creds:
+        secrets.extend([str(creds.get("password") or ""), str(creds.get("accountName") or "")])
+    payload: dict = {
+        "ok": False,
+        "error": _redact(message, *secrets),
+        "sourceTag": source_tag,
+        "retryAfterSec": LOGIN_BACKOFF_SEC if login else NETWORK_BACKOFF_SEC,
+    }
+    emit(payload, code)
+
+
+def _run() -> None:
     parser = argparse.ArgumentParser(description="Fetch Dexcom Share glucose")
     parser.add_argument(
         "--credentials",
-        default=os.path.expanduser("~/.config/omarchy/dexcom-share.json"),
-        help="Path to credentials JSON (never pass password on argv)",
+        default=os.environ.get("DEXCOM_SHARE_CREDENTIALS")
+        or os.path.expanduser("~/.config/omarchy/dexcom-share.json"),
+        help="Path to credentials JSON (never pass the password on argv or in the environment)",
     )
     parser.add_argument(
         "--session-cache",
@@ -538,10 +640,21 @@ def main() -> None:
         default=288,
         help="Max readings to fetch (default 288 ~= 24h at 5 min)",
     )
+    parser.add_argument(
+        "--source-tag",
+        action="store_true",
+        help="Print only a source tag for the credentials file and exit",
+    )
     args = parser.parse_args()
+    credentials_path = Path(args.credentials).expanduser()
+    source_tag = compute_source_tag(credentials_path)
+    if args.source_tag:
+        emit({"ok": True, "sourceTag": source_tag}, 0)
+    if source_tag in SOURCE_TAG_STATES:
+        _emit_failure("Credentials are not usable", None, source_tag, 2, login=True)
     minutes = max(5, min(1440, int(args.minutes)))
     max_count = max(1, min(288, int(args.max_count)))
-    creds = load_credentials(Path(args.credentials).expanduser())
+    creds = load_credentials(credentials_path)
     cache_path = Path(args.session_cache).expanduser()
 
     session_id = load_cached_session(cache_path, creds)
@@ -550,23 +663,32 @@ def main() -> None:
 
     entries, error = read_glucose(creds, session_id, minutes=minutes, max_count=max_count)
     if error == "session_invalid":
+        # One re-login per process. A rejected login does not try again here.
         session_id = login(creds)
         entries, error = read_glucose(creds, session_id, minutes=minutes, max_count=max_count)
     if error or not isinstance(entries, list):
-        emit(
-            {
-                "ok": False,
-                "error": _redact(
-                    f"Glucose fetch failed: {error or 'No glucose data'}",
-                    creds.get("password", ""),
-                    creds.get("accountName", ""),
-                ),
-            },
+        _emit_failure(
+            f"Glucose fetch failed: {error or 'No glucose data'}",
+            creds,
+            identity_source_tag(creds),
             1,
+            login=False,
         )
 
     save_cached_session(cache_path, creds, session_id)
-    emit(normalize(entries), 0)
+    payload = normalize(entries)
+    payload["sourceTag"] = identity_source_tag(creds)
+    emit(payload, 0)
+
+
+def main() -> None:
+    try:
+        _run()
+    except SystemExit:
+        raise
+    except Exception:
+        # Never print a traceback: it can include request bodies or file text.
+        emit({"ok": False, "error": "Fetch failed"}, 1)
 
 
 if __name__ == "__main__":

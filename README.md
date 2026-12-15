@@ -60,7 +60,7 @@ It looks like below. Don't feel overwhelmed by the curly braces (sometimes refer
 - Use the same Share login you use to follow readings
 - Set `"region"` to `"us"` if you are in the United States, or `"ous"` if you are outside the US
 - Save the file
-- Leave the file permissions alone (`chmod 600` keeps it private to you)
+- Leave the file permissions alone (`chmod 600` keeps it private to you). The file must be a regular file you own, not a symlink, and not readable by anyone else.
 
 ### 3. Wait a moment
 
@@ -86,9 +86,11 @@ Dexcom Share sends a new reading about every 5 minutes. The newest one counts as
 - **Older than 15 minutes:** the bar chip turns gray and says `stale`. The panel still shows the last number, labeled `Stale · <age> ago`. Those readings stay on the chart.
 - **No timestamp, or a timestamp in the future:** the bar shows `--` and the panel says **Unavailable**. Older readings that did have a real time stay on the chart. The widget does not invent a clock time.
 
-The age is checked about every 15 seconds, so a reading can turn stale between refreshes.
+The age is checked about every 15 seconds, even if refresh is set as high as 10 minutes. A reading cannot stay green after it is 15 minutes old, and a newer reading is not marked stale early.
 
-Changing the credentials file, or the account inside it (username, password, or region), clears the reading, chart, and error from the previous account. A fetch that was already running is dropped, so its result is not shown as the new account.
+Changing the credentials file, or the account inside it (username, password, region, application id, or account id), clears the reading and chart from the previous account. A fetch already running for the old account is dropped. Saving the same account again does not clear it. If a fetch fails for the same account, the last reading and chart stay up, the chip turns gray, and the panel shows the error.
+
+The desktop shell never reads the password. A small helper reads the private credentials file and Share responses. The shell only receives a source tag and glucose readings. The password is not put on the command line or in the environment. Share requests go to Dexcom over HTTPS and are not followed off HTTPS. A failed login waits before trying again, so a short refresh interval does not hammer the account.
 
 ## Common settings
 
@@ -147,7 +149,7 @@ Run the `glucoseUnit mmol/L` command in [Common settings](#common-settings) agai
 
 ## Important safety note
 
-**Not a medical device.** For informational monitoring only — do **not** use this for treatment decisions. Always follow your clinician’s guidance and your CGM / pump’s own alerts.
+**Not a medical device.** For informational monitoring only — do **not** use this for treatment decisions. Readings can be delayed or missing. Always follow your clinician’s guidance and your CGM / pump’s own alerts.
 
 **Not affiliated with Dexcom, Inc.** Dexcom® and Dexcom Share® are trademarks of their respective owners.
 

@@ -6,6 +6,8 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
+import re
 import sys
 import tempfile
 import time
@@ -46,6 +48,10 @@ class ParseStampTests(unittest.TestCase):
         stamped, age = df.parse_stamp({"WT": "Date(1700000000000)"})
         self.assertEqual(stamped, 1700000000)
         self.assertGreaterEqual(age, 0)
+
+    def test_seconds_stamp_is_not_divided_again(self):
+        stamped, _age = df.parse_stamp({"ST": "Date(1700000000)"})
+        self.assertEqual(stamped, 1700000000)
 
     def test_prefers_wt_over_st(self):
         stamped, _ = df.parse_stamp(
@@ -246,6 +252,17 @@ class NormalizeTests(unittest.TestCase):
         self.assertEqual(payload["history"][0]["epochSec"], recent)
         self.assertNotEqual(payload["epochSec"], recent)
 
+    def test_duplicate_epochs_keep_one_point(self):
+        payload = df.normalize(
+            [
+                {"Value": 100, "Trend": "Flat", "WT": "Date(1700000000000)"},
+                {"Value": 130, "Trend": "SingleUp", "WT": "Date(1700000000000)"},
+            ]
+        )
+        self.assertEqual(len(payload["history"]), 1)
+        self.assertEqual(payload["history"][0]["mgdl"], 130)
+        self.assertEqual(payload["mgdl"], 130)
+
     def test_missing_points_exits(self):
         with unittest.mock.patch.object(df.sys.stdout, "write"):
             with self.assertRaises(SystemExit) as raised:
@@ -329,6 +346,29 @@ class SessionCacheTests(unittest.TestCase):
             cache_path = Path(tmp) / "session.json"
             df.save_cached_session(cache_path, creds, sid)
             self.assertIsNone(df.load_cached_session(cache_path, other))
+            self.assertFalse(cache_path.exists())
+
+    def test_password_change_drops_session_cache(self):
+        creds = {
+            "accountName": "caregiver@example.com",
+            "region": "us",
+            "password": "secret-password",
+            "applicationId": df.APP_ID,
+            "base": df.HOSTS["us"],
+        }
+        other = dict(creds)
+        other["password"] = "different-password"
+        sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "omarchy-dexcom"
+            cache_path = cache_dir / "session.json"
+            df.save_cached_session(cache_path, creds, sid)
+            self.assertEqual(cache_dir.stat().st_mode & 0o777, 0o700)
+            stored = cache_path.read_text()
+            self.assertNotIn("secret-password", stored)
+            self.assertIn("sourceTag", stored)
+            self.assertIsNone(df.load_cached_session(cache_path, other))
+            self.assertFalse(cache_path.exists())
 
 
 class ReadGlucoseTests(unittest.TestCase):
@@ -499,6 +539,145 @@ class TransportTests(unittest.TestCase):
         )
         self.assertIsNotNone(redirected)
         self.assertTrue(redirected.full_url.startswith("https://"))
+
+
+class SourceTagTests(unittest.TestCase):
+    def write_creds(self, directory: Path, name: str, payload: dict) -> Path:
+        path = directory / name
+        df._write_private_json(path, payload)
+        return path
+
+    def test_source_tag_hides_secrets_and_ignores_formatting(self):
+        password = "secret-password"
+        account = {
+            "accountName": "caregiver@example.com",
+            "password": password,
+            "region": "us",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            compact = self.write_creds(directory, "a.json", account)
+            pretty = directory / "b.json"
+            pretty.write_text(json.dumps({
+                "region": "US",
+                "password": password,
+                "username": "caregiver@example.com",
+            }, indent=2))
+            os.chmod(pretty, 0o600)
+            self.assertEqual(df.compute_source_tag(compact), df.compute_source_tag(pretty))
+            output = io.StringIO()
+            argv = ["dexcom_fetch.py", "--source-tag", "--credentials", str(compact)]
+            with unittest.mock.patch.object(df.sys, "argv", argv), \
+                    unittest.mock.patch.object(df.sys, "stdout", output):
+                with self.assertRaises(SystemExit) as raised:
+                    df.main()
+            self.assertEqual(raised.exception.code, 0)
+            text = output.getvalue()
+            self.assertNotIn(password, text)
+            self.assertNotIn("caregiver@example.com", text)
+            payload = json.loads(text)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(len(payload["sourceTag"]), 64)
+
+    def test_identity_field_changes_the_tag(self):
+        base = {
+            "accountName": "caregiver@example.com",
+            "password": "secret-password",
+            "region": "us",
+            "applicationId": df.APP_ID,
+            "accountId": "",
+        }
+        original = df.identity_source_tag(base)
+        for field, value in (
+            ("password", "other-password"),
+            ("region", "ous"),
+            ("accountName", "other@example.com"),
+            ("applicationId", "app-other"),
+            ("accountId", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+        ):
+            changed = dict(base)
+            changed[field] = value
+            self.assertNotEqual(original, df.identity_source_tag(changed), field)
+
+    def test_source_tag_rejects_unsafe_files(self):
+        password = "secret-password"
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            good = self.write_creds(directory, "good.json", {
+                "accountName": "caregiver@example.com",
+                "password": password,
+                "region": "us",
+            })
+            missing = directory / "missing.json"
+            self.assertEqual(df.compute_source_tag(missing), "missing")
+            invalid = directory / "invalid.json"
+            invalid.write_text("{not-json")
+            os.chmod(invalid, 0o600)
+            self.assertEqual(df.compute_source_tag(invalid), "invalid")
+            loose = directory / "loose.json"
+            loose.write_text(good.read_text())
+            os.chmod(loose, 0o644)
+            self.assertEqual(df.compute_source_tag(loose), "unreadable")
+            link = directory / "link.json"
+            os.symlink(good, link)
+            self.assertEqual(df.compute_source_tag(link), "unreadable")
+            huge = directory / "huge.json"
+            fd = os.open(huge, os.O_WRONLY | os.O_CREAT, 0o600)
+            try:
+                os.write(fd, b"x" * (df.MAX_CREDENTIAL_BYTES + 1))
+            finally:
+                os.close(fd)
+            self.assertEqual(df.compute_source_tag(huge), "too_large")
+            for path in (missing, invalid, loose, link, huge):
+                output = io.StringIO()
+                argv = ["dexcom_fetch.py", "--source-tag", "--credentials", str(path)]
+                with unittest.mock.patch.object(df.sys, "argv", argv), \
+                        unittest.mock.patch.object(df.sys, "stdout", output):
+                    with self.assertRaises(SystemExit) as raised:
+                        df.main()
+                self.assertEqual(raised.exception.code, 0)
+                self.assertNotIn(password, output.getvalue())
+
+    def test_unexpected_exception_does_not_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.write_creds(Path(tmp), "creds.json", {
+                "accountName": "caregiver@example.com",
+                "password": "secret-password",
+                "region": "us",
+            })
+            output = io.StringIO()
+            error = io.StringIO()
+            argv = ["dexcom_fetch.py", "--credentials", str(path), "--session-cache", str(Path(tmp) / "session.json")]
+            with unittest.mock.patch.object(df.sys, "argv", argv), \
+                    unittest.mock.patch.object(df.sys, "stdout", output), \
+                    unittest.mock.patch.object(df.sys, "stderr", error), \
+                    unittest.mock.patch.object(df, "login", return_value="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"), \
+                    unittest.mock.patch.object(df, "read_glucose", return_value=([{"Value": 100}], None)), \
+                    unittest.mock.patch.object(df, "normalize", side_effect=RuntimeError("secret-password")):
+                with self.assertRaises(SystemExit) as raised:
+                    df.main()
+            self.assertEqual(raised.exception.code, 1)
+            combined = output.getvalue() + error.getvalue()
+            self.assertNotIn("Traceback", combined)
+            self.assertNotIn("secret-password", combined)
+            self.assertEqual(json.loads(output.getvalue())["error"], "Fetch failed")
+
+
+class PluginSurfaceTests(unittest.TestCase):
+    def test_service_does_not_read_credentials_in_qml(self):
+        service = (ROOT / "Service.qml").read_text()
+        model = (ROOT / "DexcomModel.js").read_text()
+        self.assertNotIn("FileView", service)
+        self.assertNotIn("sourceFingerprint", service)
+        self.assertNotIn("fnv1a", model)
+        self.assertNotIn("--credentials", service)
+
+    def test_no_property_change_signal_is_overridden(self):
+        service = (ROOT / "Service.qml").read_text()
+        properties = set(re.findall(r"property\s+\w+\s+(\w+)", service))
+        functions = set(re.findall(r"function\s+(\w+)\s*\(", service))
+        collisions = functions & {name + "Changed" for name in properties}
+        self.assertEqual(collisions, set())
 
 
 if __name__ == "__main__":

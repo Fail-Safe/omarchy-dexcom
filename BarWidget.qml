@@ -279,7 +279,7 @@ BarWidget {
     text: ""
     labelVisible: false
     hasVisualContent: true
-    fixedWidth: Style.space(52)
+    fixedWidth: Commons.Style.space(52)
     active: false
     useActiveColor: false
     tooltipText: DexcomModel.readingTooltip(
@@ -287,8 +287,8 @@ BarWidget {
 
     Rectangle {
       anchors.centerIn: parent
-      width: Math.max(Style.space(36), badgeLabel.implicitWidth + Style.space(12))
-      height: Style.space(21)
+      width: Math.max(Commons.Style.space(36), badgeLabel.implicitWidth + Commons.Style.space(12))
+      height: Commons.Style.space(21)
       radius: height / 2
       color: root.healthColor
       opacity: root.paused ? 0.55 : (root.readingState === "stale" ? 0.75 : 1)
@@ -303,7 +303,7 @@ BarWidget {
         textFormat: Text.PlainText
         color: root.service ? root.service.badgeTextColor : "#ffffff"
         font.family: button.fontFamily
-        font.pixelSize: Style.font.caption
+        font.pixelSize: Commons.Style.font.caption
         font.bold: true
         renderType: Text.NativeRendering
       }
@@ -323,7 +323,7 @@ BarWidget {
 
     readonly property color foreground: root.bar ? root.bar.foreground : Commons.Color.foreground
     readonly property color dim: Qt.darker(foreground, 1.5)
-    readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+    readonly property string fontFamily: root.bar ? root.bar.fontFamily : Commons.Style.font.family
 
     function switchPanel(direction) {
       if (root.bar && typeof root.bar.switchPanelFrom === "function") return root.bar.switchPanelFrom(root, direction)
@@ -336,8 +336,8 @@ BarWidget {
       bar: root.bar
       open: panel.opened
       focusTarget: keyCatcher
-      contentWidth: fittedContentWidth(Style.space(420))
-      contentHeight: fittedContentHeight(content.implicitHeight, Style.space(640))
+      contentWidth: fittedContentWidth(Commons.Style.space(420))
+      contentHeight: fittedContentHeight(content.implicitHeight, Commons.Style.space(640))
 
       PanelKeyCatcher {
         id: keyCatcher
@@ -365,7 +365,7 @@ BarWidget {
           ColumnLayout {
             id: content
             width: parent.width
-            spacing: Style.space(12)
+            spacing: Commons.Style.space(12)
 
             PanelHero {
               Layout.fillWidth: true
@@ -380,7 +380,7 @@ BarWidget {
                   textFormat: Text.PlainText
                   color: root.healthColor
                   font.family: panel.fontFamily
-                  font.pixelSize: Style.font.display
+                  font.pixelSize: Commons.Style.font.display
                 }
               }
             }
@@ -394,7 +394,7 @@ BarWidget {
               color: DexcomModel.readingStatusIsError(
                 root.mgdl, root.readingState, root.paused, root.checking, root.lastError) ? "#ef4444" : panel.dim
               font.family: panel.fontFamily
-              font.pixelSize: Style.font.bodySmall
+              font.pixelSize: Commons.Style.font.bodySmall
               wrapMode: Text.WordWrap
             }
 
@@ -404,13 +404,13 @@ BarWidget {
               textFormat: Text.PlainText
               color: panel.foreground
               font.family: panel.fontFamily
-              font.pixelSize: Style.font.caption
+              font.pixelSize: Commons.Style.font.caption
               font.bold: true
             }
 
             RowLayout {
               Layout.fillWidth: true
-              spacing: Style.space(6)
+              spacing: Commons.Style.space(6)
               Repeater {
                 model: [1, 4, 12, 24]
                 delegate: Button {
@@ -425,9 +425,9 @@ BarWidget {
             Rectangle {
               id: chartFrame
               Layout.fillWidth: true
-              Layout.preferredHeight: Style.space(180)
-              implicitHeight: Style.space(180)
-              radius: Style.cornerRadius
+              Layout.preferredHeight: Commons.Style.space(180)
+              implicitHeight: Commons.Style.space(180)
+              radius: Commons.Style.cornerRadius
               color: Qt.rgba(panel.foreground.r, panel.foreground.g, panel.foreground.b, 0.04)
               clip: true
 
@@ -457,7 +457,7 @@ BarWidget {
               Canvas {
                 id: chartCanvas
                 anchors.fill: parent
-                anchors.margins: Style.space(4)
+                anchors.margins: Commons.Style.space(4)
                 antialiasing: true
                 renderTarget: Canvas.Image
                 renderStrategy: Canvas.Immediate
@@ -516,7 +516,7 @@ BarWidget {
               textFormat: Text.PlainText
               color: panel.dim
               font.family: panel.fontFamily
-              font.pixelSize: Style.font.caption
+              font.pixelSize: Commons.Style.font.caption
               horizontalAlignment: Text.AlignHCenter
             }
 
@@ -532,7 +532,7 @@ BarWidget {
               textFormat: Text.PlainText
               color: panel.dim
               font.family: panel.fontFamily
-              font.pixelSize: Style.font.caption
+              font.pixelSize: Commons.Style.font.caption
               wrapMode: Text.WordWrap
               horizontalAlignment: Text.AlignHCenter
               opacity: 0.85
@@ -544,7 +544,7 @@ BarWidget {
               textFormat: Text.PlainText
               color: panel.dim
               font.family: panel.fontFamily
-              font.pixelSize: Style.font.caption
+              font.pixelSize: Commons.Style.font.caption
               wrapMode: Text.WordWrap
               horizontalAlignment: Text.AlignHCenter
             }

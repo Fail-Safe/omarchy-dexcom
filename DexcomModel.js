@@ -129,8 +129,8 @@ function coloredTrendSegments(points, urgentLow, low, high, urgentHigh) {
   return segments
 }
 
-// Dexcom Share reports mg/dL. Display may convert with the usual clinical factor.
-var MGDL_PER_MMOL = 18.0
+// IFCC conversion: 1 mmol/L = 18.0156 mg/dL. Display rounds mmol/L to 0.1.
+var MGDL_PER_MMOL = 18.0156
 
 function normalizeUnit(unit) {
   var raw = String(unit || "").trim().toLowerCase()
@@ -206,7 +206,10 @@ function readingState(epochSec, nowSec) {
   return "live"
 }
 
-function displayLevel(level, state) {
+function displayLevel(level, state, lastError, checking) {
+  // A failed fetch keeps the last value, but the chip must not stay the
+  // in-range color while that error is showing.
+  if (lastError && !checking) return "unknown"
   if (state !== "live") return "unknown"
   if (!level) return "unknown"
   return level
@@ -238,25 +241,25 @@ function readingMeta(trend, ageText, state, mgdl) {
 function readingTooltip(mgdl, glucoseText, arrow, ageText, state, paused, lastError) {
   var pause = paused ? " (paused)" : ""
   var withArrow = glucoseText + (arrow ? " " + arrow : "")
-  if (state === "stale") return "Dexcom: stale — " + withArrow + " · " + ageText + pause
+  var error = lastError ? " — " + lastError : ""
+  if (state === "stale") return "Dexcom: stale — " + withArrow + " · " + ageText + error + pause
   if (!isFinite(mgdl) || mgdl < 0)
-    return "Dexcom: offline" + (lastError ? " — " + lastError : "")
-  if (state !== "live") return "Dexcom: unavailable — timestamp unknown"
-  return "Dexcom: " + withArrow + " · " + ageText + pause
+    return "Dexcom: offline" + error
+  if (state !== "live") return "Dexcom: unavailable — timestamp unknown" + error
+  return "Dexcom: " + withArrow + " · " + ageText + error + pause
 }
 
 function readingStatusMessage(mgdl, glucoseText, ageText, state, paused, checking, lastError) {
   if (paused) return "Monitoring paused"
   if (checking) return "Fetching…"
+  if (lastError) return String(lastError)
   if (state === "stale") return "Last reading is stale · " + ageText
   if (isFinite(mgdl) && mgdl >= 0 && state !== "live") return glucoseText + " · timestamp unknown"
-  return lastError ? String(lastError) : ""
+  return ""
 }
 
 function readingStatusIsError(mgdl, state, paused, checking, lastError) {
   if (paused || checking || !lastError) return false
-  if (state === "stale") return false
-  if (isFinite(mgdl) && mgdl >= 0 && state !== "live") return false
   return true
 }
 
@@ -286,34 +289,6 @@ function finiteEpoch(value) {
 // Identity of a Dexcom Share source. The password is hashed, not stored.
 // Same contents produce the same fingerprint; username, password, region,
 // application id, or account id changes produce a different one.
-function fnv1a(text) {
-  var hash = 2166136261
-  var value = String(text || "")
-  for (var i = 0; i < value.length; i++) {
-    hash ^= value.charCodeAt(i)
-    // 16777619 = 2^24 + 2^8 + 2^7 + 2^4 + 2^1, kept in uint32 without Math.imul.
-    hash = (hash + ((hash << 1) + (hash << 4) + (hash << 7) + (hash << 8) + (hash << 24))) >>> 0
-  }
-  return hash.toString(16)
-}
-
-function sourceFingerprint(rawText) {
-  var text = String(rawText || "")
-  var data
-  try {
-    data = JSON.parse(text)
-  } catch (e) {
-    return "invalid:" + fnv1a(text)
-  }
-  if (!data || Object.prototype.toString.call(data) !== "[object Object]")
-    return "invalid:" + fnv1a(text)
-  var account = String(data.accountName || data.username || "").trim()
-  var password = data.password == null ? "" : String(data.password)
-  var region = String(data.region || "us").trim().toLowerCase()
-  var applicationId = String(data.applicationId || "").trim()
-  var accountId = String(data.accountId || "").trim()
-  return fnv1a([account, password, region, applicationId, accountId].join("\0"))
-}
 
 
 function normalizeHistory(rawHistory) {
@@ -423,7 +398,13 @@ function parseFetchPayload(raw) {
     return { ok: false, error: "Invalid JSON from fetch helper" }
   }
   if (!data || data.ok !== true) {
-    return { ok: false, error: (data && data.error) ? String(data.error) : "Fetch failed" }
+    var retry = parseInt(data && data.retryAfterSec, 10)
+    return {
+      ok: false,
+      error: (data && data.error) ? String(data.error) : "Fetch failed",
+      sourceTag: data && data.sourceTag ? String(data.sourceTag) : "",
+      retryAfterSec: isFinite(retry) && retry > 0 ? retry : 0
+    }
   }
   var mgdl = parseInt(data.mgdl, 10)
   if (!isFinite(mgdl)) return { ok: false, error: "Missing glucose value" }
@@ -441,6 +422,8 @@ function parseFetchPayload(raw) {
     ageSec: isFinite(parseInt(data.ageSec, 10)) ? parseInt(data.ageSec, 10) : -1,
     epochSec: epochSec,
     history: history,
+    sourceTag: data.sourceTag ? String(data.sourceTag) : "",
+    retryAfterSec: 0,
     error: ""
   }
 }

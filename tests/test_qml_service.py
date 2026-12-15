@@ -160,14 +160,12 @@ ShellRoot {
                     verify(!service.checking, "failed process start left checking stuck")
                     verify(service.lastError === "fetch process failed to start",
                         "failed start error mismatch: " + service.lastError)
-                    verify(service.mgdl === -1 && service.ageSec === -1
-                        && service.epochSec === -1
-                        && service.stampedAt === "" && service.history.length === 0,
-                        "failed start left stale reading visible")
-                    verify(first.service.badgeText === "--", "failed start badge still shows reading")
-                    verify(first.service.status().indexOf("offline") >= 0
-                        && first.service.status().indexOf("fetch process failed to start") >= 0,
-                        "failed start status does not show offline/error")
+                    verify(service.mgdl === 90 && service.history.length === 2,
+                        "failed start cleared history")
+                    verify(service.displayLevel === "unknown", "failed start still looks live")
+                    verify(service.stampedAt === "fixture-5", "failed start dropped the last stamp")
+                    verify(first.service.status().indexOf("fetch process failed to start") >= 0,
+                        "failed start status does not show the error")
                     verify(started() === 5, "failed start counted as fetch")
                     swapHelper("good", GOODHELPER)
                     advance(); break
@@ -224,8 +222,11 @@ ShellRoot {
             bin_dir = directory / "bin"
             bin_dir.mkdir()
             helper = bin_dir / "python3"
-            helper.write_text("#!" + sys.executable + "\n" + '''import json, os, time
+            helper.write_text("#!" + sys.executable + "\n" + '''import json, os, sys, time
 from pathlib import Path
+if "--source-tag" in sys.argv:
+    print('{"ok":true,"sourceTag":"fixture"}')
+    raise SystemExit(0)
 path = Path(os.environ["DEXCOM_TEST_COUNTS"])
 counts = json.loads(path.read_text())
 counts["started"] += 1
@@ -240,7 +241,7 @@ now = int(time.time())
 counts["finished"] += 1
 save()
 print(json.dumps({"ok": True, "mgdl": 90, "trend": "Flat", "ageSec": 0,
-    "epochSec": now, "stampedAt": "fixture-" + str(invocation), "history": [
+    "epochSec": now, "sourceTag": "fixture", "stampedAt": "fixture-" + str(invocation), "history": [
         {"epochSec": now - 300, "mgdl": 95}, {"epochSec": now, "mgdl": 90}]}))
 ''')
             helper.chmod(0o700)
@@ -373,8 +374,11 @@ ShellRoot {
             bin_dir = directory / "bin"
             bin_dir.mkdir()
             helper = bin_dir / "python3"
-            helper.write_text("#!" + sys.executable + "\n" + r'''import json, os, time
+            helper.write_text("#!" + sys.executable + "\n" + r'''import json, os, sys, time
 from pathlib import Path
+if "--source-tag" in sys.argv:
+    print('{"ok":true,"sourceTag":"fixture"}')
+    raise SystemExit(0)
 path = Path(os.environ["DEXCOM_TEST_COUNTS"])
 counts = json.loads(path.read_text())
 counts["started"] += 1
@@ -388,16 +392,16 @@ if invocation == 1:
     latest = now - 3600
     earlier = now - 7200
     payload = {"ok": True, "mgdl": 140, "trend": "SingleUp", "ageSec": now - latest,
-        "epochSec": latest, "stampedAt": "fixture-stale", "history": [
+        "epochSec": latest, "sourceTag": "fixture", "stampedAt": "fixture-stale", "history": [
             {"epochSec": earlier, "mgdl": 130, "trend": "Flat", "ageSec": now - earlier},
             {"epochSec": latest, "mgdl": 140, "trend": "SingleUp", "ageSec": now - latest}]}
 elif invocation == 2:
     payload = {"ok": True, "mgdl": 119, "trend": "Flat", "ageSec": -1,
-        "epochSec": None, "stampedAt": "", "history": []}
+        "epochSec": None, "sourceTag": "fixture", "stampedAt": "", "history": []}
 else:
     latest = now - 30
     payload = {"ok": True, "mgdl": 108, "trend": "Flat", "ageSec": 30,
-        "epochSec": latest, "stampedAt": "fixture-fresh", "history": [
+        "epochSec": latest, "sourceTag": "fixture", "stampedAt": "fixture-fresh", "history": [
             {"epochSec": latest, "mgdl": 108, "trend": "Flat", "ageSec": 30}]}
 print(json.dumps(payload))
 ''')
@@ -484,65 +488,64 @@ ShellRoot {
                     stage++; ticks = 0; break
                 case 1:
                     if (!(started() >= 2 && service.checking)) return
-                    forbiddenStamp = pathA
-                    leakedStamp = false
                     usePath(pathB)
-                    verify(service.mgdl === -1 && service.epochSec === -1, "old reading not cleared")
-                    verify(service.history.length === 0 && service.stampedAt === "", "old chart not cleared")
-                    verify(service.lastError === "" && service.badgeText === "--", "old badge not cleared")
                     stage++; ticks = 0; break
                 case 2:
+                    if (service.stampedAt === pathA) return
+                    verify(service.mgdl === -1 && service.epochSec === -1, "old reading not cleared")
+                    verify(service.history.length === 0 && service.stampedAt === "", "old chart not cleared")
+                    verify(service.lastError === "", "old error not cleared")
+                    forbiddenStamp = pathA
+                    leakedStamp = false
+                    stage++; ticks = 0; break
+                case 3:
                     if (service.checking || service.stampedAt !== pathB) return
                     verify(!leakedStamp, "late result from the old source was applied")
                     verify(service.history.length === 1 && service.mgdl === 120, "new source reading")
                     verify(service.lastError === "", "stale error on new source")
                     usePath(pathE)
                     stage++; ticks = 0; break
-                case 3:
+                case 4:
                     if (!(service.checking && service.trackedPath === pathE)) return
-                    forbiddenStamp = pathE
-                    leakedStamp = false
                     leakedError = false
                     usePath(pathC)
-                    verify(service.mgdl === -1 && service.history.length === 0, "error source not cleared")
-                    verify(service.lastError === "", "error source left an error")
                     stage++; ticks = 0; break
-                case 4:
+                case 5:
                     if (service.checking || service.stampedAt !== pathC) return
-                    verify(!leakedStamp, "late stamp from the error source was applied")
                     verify(!leakedError, "late error from the old source was applied")
                     verify(service.lastError === "" && service.history.length === 1, "new source after error")
                     mark = started()
                     usePath(pathC)
                     stage++; ticks = 0; break
-                case 5:
+                case 6:
                     if (ticks < 8) return
                     verify(started() === mark, "re-saving the same path fetched again")
                     verify(service.stampedAt === pathC && service.mgdl === 120, "re-save wiped the reading")
                     service.setPaused(true)
                     mark = started()
                     usePath(pathD)
-                    verify(service.paused && service.mgdl === -1 && service.history.length === 0,
-                        "paused source change kept the old account")
-                    stage++; ticks = 0; break
-                case 6:
-                    if (ticks < 8) return
-                    verify(started() === mark, "paused source change fetched")
-                    verify(service.stampedAt === "" && service.lastError === "", "paused change applied a result")
-                    service.setPaused(false)
                     stage++; ticks = 0; break
                 case 7:
+                    if (service.mgdl !== -1 || service.history.length !== 0) {
+                        verify(ticks < 40, "paused source change kept the old account")
+                        return
+                    }
+                    verify(started() === mark, "paused source change fetched")
+                    verify(service.paused && service.stampedAt === "" && service.lastError === "",
+                        "paused change applied a result")
+                    service.setPaused(false)
+                    stage++; ticks = 0; break
+                case 8:
                     if (service.checking || service.stampedAt !== pathD) return
                     verify(service.history.length === 1, "resume did not load the new source")
                     service.refresh()
                     stage++; ticks = 0; break
-                case 8:
+                case 9:
                     if (!service.checking) return
                     usePath(pathE)
                     usePath(pathF)
-                    verify(service.mgdl === -1 && service.history.length === 0, "rapid edit kept old data")
                     stage++; ticks = 0; break
-                case 9:
+                case 10:
                     if (service.checking || service.stampedAt !== pathF) return
                     verify(service.lastError.indexOf("old-account-error") < 0, "rapid edit kept the old error")
                     verify(service.history.length === 1 && service.mgdl === 120, "rapid edit final source")
@@ -576,22 +579,38 @@ ShellRoot {
             helper = bin_dir / "python3"
             helper.write_text("#!" + sys.executable + "\n" + r'''import json, os, sys, time
 from pathlib import Path
+
+def creds_path():
+    if "--credentials" in sys.argv:
+        return sys.argv[sys.argv.index("--credentials") + 1]
+    return os.environ.get("DEXCOM_SHARE_CREDENTIALS", "")
+
+def source_tag(file_path):
+    try:
+        data = json.loads(Path(file_path).read_text())
+        return str(data.get("accountName") or "invalid")
+    except Exception:
+        return "missing"
+
+creds = creds_path()
+tag = source_tag(creds)
+if "--source-tag" in sys.argv:
+    print(json.dumps({"ok": True, "sourceTag": tag}))
+    raise SystemExit(0)
 path = Path(os.environ["DEXCOM_TEST_COUNTS"])
 counts = json.loads(path.read_text())
 counts["started"] += 1
-args = sys.argv
-creds = args[args.index("--credentials") + 1] if "--credentials" in args else ""
 counts["lastCreds"] = creds
 pending = path.with_suffix(".tmp")
 pending.write_text(json.dumps(counts))
 pending.replace(path)
 time.sleep(0.35)
 now = int(time.time())
-if "error-source" in creds:
-    print(json.dumps({"ok": False, "error": "old-account-error"}))
+if tag == "error-source" or "error-source" in creds:
+    print(json.dumps({"ok": False, "error": "old-account-error", "sourceTag": tag}))
 else:
     print(json.dumps({"ok": True, "mgdl": 120, "trend": "Flat", "ageSec": 0,
-        "epochSec": now, "stampedAt": creds, "history": [
+        "epochSec": now, "sourceTag": tag, "stampedAt": creds, "history": [
             {"epochSec": now, "mgdl": 120, "trend": "Flat", "ageSec": 0}]}))
 ''')
             helper.chmod(0o700)
