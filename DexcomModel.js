@@ -398,6 +398,77 @@ function formatClock(epochSec) {
   return hr + ":" + mm + " " + ampm
 }
 
+// Space between a centered hour label and the left edge, or the right-edge
+// "now" label. Widths come from the caller (canvas measureText), not from
+// how many minutes past the hour it is.
+var CHART_AXIS_GAP = 6
+
+function chartLabelFits(centerX, labelWidth, plotW, nowWidth, gap) {
+  if (!isFinite(centerX) || !isFinite(labelWidth) || !isFinite(plotW) || plotW <= 0) return false
+  if (labelWidth < 0) return false
+  var g = isFinite(gap) && gap >= 0 ? gap : CHART_AXIS_GAP
+  var nowW = isFinite(nowWidth) && nowWidth > 0 ? nowWidth : 0
+  var left = centerX - labelWidth / 2
+  var right = centerX + labelWidth / 2
+  return left >= g && right + g <= plotW - nowW
+}
+
+// Hour labels for the panel chart. x is plot-relative (0 at the left edge,
+// plotW at the right, where "now" is right-aligned). A tick is returned even
+// when its text is omitted, so the mark can still be drawn.
+function chartTimeAxis(nowSec, hours, plotW, measure, gap) {
+  var g = isFinite(gap) && gap >= 0 ? gap : CHART_AXIS_GAP
+  var widthOf = function(text) {
+    var n = measure(String(text))
+    return isFinite(n) && n > 0 ? n : 0
+  }
+  var nowText = "now"
+  var nowWidth = widthOf(nowText)
+  var spanHours = isFinite(hours) && hours > 0 ? hours : 1
+  var span = spanHours * 3600
+  var xMax = isFinite(nowSec) ? nowSec : Math.floor(Date.now() / 1000)
+  var xMin = xMax - span
+  if (spanHours < 4) {
+    var leftText = spanHours + "h ago"
+    var leftWidth = widthOf(leftText)
+    var leftX = g + leftWidth / 2
+    var showLeft = chartLabelFits(leftX, leftWidth, plotW, nowWidth, g)
+    return {
+      nowText: nowText,
+      nowWidth: nowWidth,
+      leftText: showLeft ? leftText : "",
+      leftX: leftX,
+      ticks: []
+    }
+  }
+  var stepSec = spanHours >= 12 ? 3600 : 1800
+  var labelEverySec = spanHours >= 24 ? 4 * 3600 : (spanHours >= 12 ? 3 * 3600 : 3600)
+  var firstTick = Math.ceil(xMin / stepSec) * stepSec
+  var ticks = []
+  for (var tx = firstTick; tx < xMax; tx += stepSec) {
+    var x = ((tx - xMin) / span) * plotW
+    var wantLabel = tx % labelEverySec === 0
+    var text = wantLabel ? formatClock(tx) : ""
+    var labelWidth = text ? widthOf(text) : 0
+    var labeled = wantLabel && text !== "" && chartLabelFits(x, labelWidth, plotW, nowWidth, g)
+    ticks.push({
+      epochSec: tx,
+      x: x,
+      text: labeled ? text : "",
+      labelWidth: labelWidth,
+      major: tx % 3600 === 0,
+      labeled: labeled
+    })
+  }
+  return {
+    nowText: nowText,
+    nowWidth: nowWidth,
+    leftText: "",
+    leftX: 0,
+    ticks: ticks
+  }
+}
+
 function parseFetchPayload(raw) {
   var text = String(raw || "").trim()
   if (!text) return { ok: false, error: "Empty response" }

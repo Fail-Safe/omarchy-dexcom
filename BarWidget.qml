@@ -241,26 +241,21 @@ BarWidget {
       ctx.fillText(sub, boxX + 8, boxY + 20)
     }
 
-    // X-axis ticks: dense marks, sparse clock labels on long ranges
+    // X-axis ticks: dense marks, sparse clock labels on long ranges.
+    // Hour text is omitted when its measured box would meet "now" or the
+    // left edge. The tick mark itself still draws.
     ctx.fillStyle = dim
-    ctx.textAlign = "center"
     ctx.textBaseline = "top"
     ctx.font = "10px sans-serif"
+    var axis = DexcomModel.chartTimeAxis(nowSec, root.chartHours, plotW, function(text) {
+      return ctx.measureText(text).width
+    })
     if (root.chartHours >= 4) {
-      // Tick density vs label density:
-      //  4h  → 30m ticks, label every hour
-      // 12h  → 1h ticks,  label every 3 hours
-      // 24h  → 1h ticks,  label every 4 hours
-      var stepSec = root.chartHours >= 12 ? 3600 : 1800
-      var labelEverySec = root.chartHours >= 24 ? 4 * 3600 : (root.chartHours >= 12 ? 3 * 3600 : 3600)
-      var edgePad = 28
-      var firstTick = Math.ceil(xMin / stepSec) * stepSec
-      for (var tx = firstTick; tx < xMax; tx += stepSec) {
-        var xx = xPos(tx)
+      for (var ti = 0; ti < axis.ticks.length; ti++) {
+        var tick = axis.ticks[ti]
+        var xx = padL + tick.x
         if (xx < padL + 2 || xx > padL + plotW - 2) continue
-        var major = (tx % 3600 === 0)
-        var labeled = (tx % labelEverySec === 0)
-        ctx.strokeStyle = labeled ? "rgba(255,255,255,0.22)" : (major ? "rgba(255,255,255,0.14)" : "rgba(255,255,255,0.07)")
+        ctx.strokeStyle = tick.labeled ? "rgba(255,255,255,0.22)" : (tick.major ? "rgba(255,255,255,0.14)" : "rgba(255,255,255,0.07)")
         ctx.lineWidth = 1
         ctx.beginPath()
         ctx.moveTo(xx, padT)
@@ -268,19 +263,24 @@ BarWidget {
         ctx.stroke()
         ctx.beginPath()
         ctx.moveTo(xx, padT + plotH)
-        ctx.lineTo(xx, padT + plotH + (labeled ? 5 : (major ? 4 : 2)))
+        ctx.lineTo(xx, padT + plotH + (tick.labeled ? 5 : (tick.major ? 4 : 2)))
         ctx.stroke()
-        if (labeled && xx > padL + edgePad && xx < padL + plotW - edgePad) {
+        if (tick.labeled) {
           ctx.fillStyle = dim
-          ctx.fillText(DexcomModel.formatClock(tx), xx, padT + plotH + 6)
+          ctx.textAlign = "center"
+          ctx.fillText(tick.text, xx, padT + plotH + 6)
         }
       }
       ctx.fillStyle = dim
       ctx.textAlign = "right"
-      ctx.fillText("now", padL + plotW, padT + plotH + 6)
+      ctx.fillText(axis.nowText, padL + plotW, padT + plotH + 6)
     } else {
-      ctx.fillText(root.chartHours + "h ago", padL + 18, padT + plotH + 4)
-      ctx.fillText("now", padL + plotW - 12, padT + plotH + 4)
+      if (axis.leftText) {
+        ctx.textAlign = "center"
+        ctx.fillText(axis.leftText, padL + axis.leftX, padT + plotH + 4)
+      }
+      ctx.textAlign = "right"
+      ctx.fillText(axis.nowText, padL + plotW, padT + plotH + 4)
     }
   }
   WidgetButton {

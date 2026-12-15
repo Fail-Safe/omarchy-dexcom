@@ -353,4 +353,76 @@ assertEq(
   "failed start status"
 )
 
+function pxPerChar(text) {
+  return String(text).length * 6
+}
+function fixedWidth(width) {
+  return function() { return width }
+}
+function axisCandidates(plan) {
+  return plan.ticks.filter(function(tick) { return tick.labelWidth > 0 })
+}
+var axisGap = 6
+var axisPlot = 360
+var axisHour = 1700000000 - (1700000000 % 3600)
+var axisNow = axisHour + 20 * 60
+
+var plan4 = context.chartTimeAxis(axisNow, 4, axisPlot, pxPerChar, axisGap)
+var hours4 = axisCandidates(plan4)
+assert(hours4.length >= 2, "4h window has hour labels")
+assertEq(hours4[hours4.length - 1].labeled, false, "hour just before Now is hidden at :20")
+assertEq(hours4[hours4.length - 2].labeled, true, "the previous hour still fits")
+assert(
+  plan4.ticks.some(function(tick) { return tick.epochSec % 3600 !== 0 && !tick.labeled }),
+  "4h half-hour ticks are marks only"
+)
+
+var plan4NarrowType = context.chartTimeAxis(axisNow, 4, axisPlot, function(text) {
+  return String(text).length
+}, axisGap)
+var hours4Tiny = axisCandidates(plan4NarrowType)
+assertEq(hours4Tiny[hours4Tiny.length - 1].labeled, true, "the same :20 tick fits when the glyphs are narrow")
+
+var plan4Left = context.chartTimeAxis(axisNow, 4, 200, fixedWidth(90), axisGap)
+var hours4Left = axisCandidates(plan4Left)
+assertEq(hours4Left[0].labeled, false, "4h label that crosses the left edge is hidden")
+assert(
+  hours4Left.every(function(tick) {
+    return tick.labeled === context.chartLabelFits(tick.x, tick.labelWidth, 200, 90, axisGap)
+  }),
+  "4h labels follow the measured boxes"
+)
+
+function assertWindowUsesWidths(spanHours, plotW) {
+  var plan = context.chartTimeAxis(axisNow, spanHours, plotW, fixedWidth(70), axisGap)
+  var cadence = axisCandidates(plan)
+  assert(cadence.length >= 2, spanHours + "h has more than one clock label")
+  assert(cadence.some(function(tick) { return !tick.labeled }), spanHours + "h hides a label that would overlap")
+  assert(cadence.some(function(tick) { return tick.labeled }), spanHours + "h keeps a label that fits")
+  assert(
+    cadence.every(function(tick) {
+      return tick.labeled === context.chartLabelFits(tick.x, tick.labelWidth, plotW, 70, axisGap)
+    }),
+    spanHours + "h placement matches measured widths"
+  )
+  assert(
+    plan.ticks.some(function(tick) { return tick.labelWidth === 0 && !tick.labeled }),
+    spanHours + "h does not label every tick"
+  )
+}
+assertWindowUsesWidths(12, 400)
+assertWindowUsesWidths(24, 480)
+
+var plan1 = context.chartTimeAxis(axisNow, 1, 400, pxPerChar, axisGap)
+assertEq(plan1.leftText, "1h ago", "1h window keeps the left label")
+assertEq(plan1.nowText, "now", "1h window keeps Now")
+assertEq(plan1.ticks.length, 0, "1h window has no hour ticks")
+var plan1Narrow = context.chartTimeAxis(axisNow, 1, 40, pxPerChar, axisGap)
+assertEq(plan1Narrow.leftText, "", "1h left label yields when it would cover Now")
+assertEq(plan1Narrow.nowText, "now", "Now stays on a narrow 1h chart")
+
+assert(!context.chartLabelFits(340, 48, 360, 24, 6), "label box overlaps Now")
+assert(context.chartLabelFits(180, 48, 360, 24, 6), "label box in the middle fits")
+assert(!context.chartLabelFits(10, 48, 360, 24, 6), "label box crosses the left edge")
+
 console.log("DexcomModel tests passed")
