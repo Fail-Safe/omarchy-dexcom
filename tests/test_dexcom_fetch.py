@@ -10,7 +10,9 @@ import io
 import json
 import os
 import re
+import select
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -933,6 +935,49 @@ class AuthAndCacheHardeningTests(unittest.TestCase):
                     os.environ.pop("XDG_CACHE_HOME", None)
                 else:
                     os.environ["XDG_CACHE_HOME"] = previous
+
+    def test_open_stdin_delivers_the_expected_tag_without_waiting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            creds = Path(tmp) / "creds.json"
+            df._write_private_json(creds, {
+                "accountName": "caregiver@example.com",
+                "password": "secret-password",
+                "region": "us",
+            })
+            env = {**os.environ, "XDG_CACHE_HOME": tmp}
+            proc = subprocess.Popen(
+                [sys.executable, str(MODULE_PATH), "--credentials-stdin",
+                 "--session-cache", str(Path(tmp) / "session.json")],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            started = time.monotonic()
+            proc.stdin.write((str(creds) + "\n" + ("f" * 64) + "\n").encode())
+            proc.stdin.flush()
+            ready, _, _ = select.select([proc.stdout], [], [], 2)
+            elapsed = time.monotonic() - started
+            self.assertTrue(ready, "helper did not answer while stdin stayed open")
+            line = proc.stdout.readline()
+            proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+            proc.wait(timeout=2)
+            self.assertLess(elapsed, 0.8)
+            payload = json.loads(line.decode())
+            self.assertTrue(payload["sourceChanged"])
+            self.assertEqual(payload["error"], "Credentials changed during fetch")
+            self.assertFalse((Path(tmp) / "session.json").exists())
+
+    def test_stdin_lines_need_a_newline_before_the_deadline(self):
+        self.assertEqual(df._stdin_lines(b"/tmp/creds.json\n" + b"ab" * 32 + b"\n", 2, False),
+                         ["/tmp/creds.json", "ab" * 32])
+        self.assertIsNone(df._stdin_lines(b"/tmp/creds.json\n", 2, False))
+        self.assertEqual(df._stdin_lines(b"/tmp/creds.json\n", 1, False), ["/tmp/creds.json"])
 
     def test_stdin_path_times_out(self):
         output = io.StringIO()

@@ -892,38 +892,79 @@ def _emit_failure(message: str, creds: dict | None, source_tag: str, code: int, 
     emit(payload, code)
 
 
-def _read_stdin_path() -> bytes:
-    """Read one credentials path from stdin, or fail after 5 seconds."""
-    buffer = sys.stdin.buffer
+MAX_STDIN_REQUEST = 8192
+_EXPECT_TAG_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _stdin_lines(blob: bytes, needed: int, eof: bool) -> list[str] | None:
+    """Split one stdin buffer. None if a required line never arrived."""
+    if len(blob) > MAX_STDIN_REQUEST or needed < 1:
+        return None
+    newlines = blob.count(b"\n")
+    parts = blob.split(b"\n")
+    if newlines >= needed or (eof and newlines == needed - 1 and parts[needed - 1] != b""):
+        return [parts[index].decode("utf-8", errors="replace").strip() for index in range(needed)]
+    return None
+
+
+def _valid_expect_tag(tag: str) -> bool:
+    return tag in SOURCE_TAG_STATES or _EXPECT_TAG_RE.fullmatch(tag) is not None
+
+
+def _read_stdin_bytes(lines_needed: int) -> tuple[bytes, bool]:
+    """Read stdin with os.read so one readline cannot hide the next line.
+
+    One 5 s deadline for the whole request. Stops at the needed newlines, EOF,
+    or the size cap. Stdin is left open; nothing here waits for it to close.
+    """
+    deadline = time.monotonic() + STDIN_PATH_WAIT_SEC
+    stream = getattr(sys.stdin, "buffer", sys.stdin)
     try:
-        readable, _, _ = select.select([buffer], [], [], STDIN_PATH_WAIT_SEC)
-    except (TypeError, ValueError, OSError):
-        # A non-file stdin (tests) cannot be waited on. Read it directly.
-        readable = [buffer]
-    if not readable:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        try:
+            data = stream.read(MAX_STDIN_REQUEST)
+        except Exception:
+            data = b""
+        return data if isinstance(data, bytes) else str(data).encode(), True
+    blob = b""
+    eof = False
+    while blob.count(b"\n") < lines_needed and len(blob) <= MAX_STDIN_REQUEST:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            readable, _, _ = select.select([fd], [], [], remaining)
+        except (TypeError, ValueError, OSError):
+            break
+        if not readable:
+            break
+        try:
+            chunk = os.read(fd, max(1, MAX_STDIN_REQUEST + 1 - len(blob)))
+        except OSError:
+            break
+        if not chunk:
+            eof = True
+            break
+        blob += chunk
+    return blob, eof
+
+
+def _read_stdin_request(lines_needed: int) -> list[str]:
+    blob, eof = _read_stdin_bytes(lines_needed)
+    parsed = _stdin_lines(blob, lines_needed, eof)
+    if parsed is None:
+        missing_tag = lines_needed > 1 and b"\n" in blob
         emit(
             {
                 "ok": False,
-                "error": "Credentials path was not provided",
+                "error": "Expected credentials tag was missing" if missing_tag else "Credentials path was not provided",
                 "sourceTag": "unreadable",
                 "retryAfterSec": 0,
             },
             2,
         )
-    return buffer.readline(MAX_STDIN_PATH + 1)
-
-
-def _read_expected_tag() -> str:
-    """Second stdin line: the tag the shell is fetching for. Empty if absent."""
-    buffer = sys.stdin.buffer
-    try:
-        readable, _, _ = select.select([buffer], [], [], 1.0)
-    except (TypeError, ValueError, OSError):
-        readable = [buffer]
-    if not readable:
-        return ""
-    line = buffer.readline(160)
-    return line.decode("utf-8", errors="replace").strip()
+    return parsed
 
 
 def _run() -> None:
@@ -968,8 +1009,9 @@ def _run() -> None:
     args = parser.parse_args()
     expected_tag = args.expect_tag.strip()
     if args.credentials_stdin:
-        line = _read_stdin_path()
-        if len(line) > MAX_STDIN_PATH or not line.strip():
+        needed = 1 if args.source_tag else 2
+        path_line, *rest = _read_stdin_request(needed)
+        if not path_line or len(path_line) > MAX_STDIN_PATH:
             emit(
                 {
                     "ok": False,
@@ -979,11 +1021,20 @@ def _run() -> None:
                 },
                 2,
             )
-        credentials_path = Path(line.decode("utf-8", errors="replace").strip()).expanduser()
+        credentials_path = Path(path_line).expanduser()
         if not args.source_tag:
-            stdin_tag = _read_expected_tag()
-            if stdin_tag:
-                expected_tag = stdin_tag
+            stdin_tag = rest[0] if rest else ""
+            if not _valid_expect_tag(stdin_tag):
+                emit(
+                    {
+                        "ok": False,
+                        "error": "Expected credentials tag was missing",
+                        "sourceTag": "unreadable",
+                        "retryAfterSec": 0,
+                    },
+                    2,
+                )
+            expected_tag = stdin_tag
     else:
         credentials_path = Path(args.credentials).expanduser()
     snap = read_credentials_snapshot(credentials_path)

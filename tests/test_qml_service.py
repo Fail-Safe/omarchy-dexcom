@@ -1044,3 +1044,146 @@ print(json.dumps({"ok": True, "mgdl": 120, "trend": "Flat", "ageSec": 0, "epochS
             self.assertEqual(result.returncode, 0, output)
             self.assertIn("DEXCOM_AUTH_BLOCK_PASSED", output)
             self.assertNotIn("DEXCOM_AUTH_BLOCK_FAILED", output)
+
+    def test_hung_probe_shows_an_error_then_a_manual_refresh_fetches(self):
+        qml = r'''import QtQuick
+import Quickshell
+import PLUGIN as Dexcom
+ShellRoot {
+    id: root
+    readonly property var service: Dexcom.Service
+    property int stage: 0
+    property int ticks: 0
+    property int probesAtError: 0
+    Component {
+        id: consumer
+        QtObject {
+            Component.onCompleted: Dexcom.Service.attachWidget()
+            Component.onDestruction: if (Dexcom.Service) Dexcom.Service.detachWidget()
+        }
+    }
+    Component.onCompleted: {
+        service.probeWatchdogMs = 400
+        service.settings = {glucoseUnit: "mg/dL", refreshIntervalSec: 600}
+        consumer.createObject(root)
+    }
+    Timer {
+        interval: 40; repeat: true; running: true
+        onTriggered: {
+            root.ticks++
+            try {
+                if (ticks > 200) throw new Error("probe recovery timed out")
+                if (stage === 0) {
+                    if (service.lastError.indexOf("timed out") < 0) return
+                    if (service.probeAttempts < 1) throw new Error("probes " + service.probeAttempts)
+                    if (service.status().indexOf("timed out") < 0) throw new Error(service.status())
+                    root.probesAtError = service.probeAttempts
+                    service.refresh()
+                    stage = 1
+                    return
+                }
+                if (service.mgdl !== 120 || service.checking) return
+                if (service.probeAttempts <= root.probesAtError) throw new Error("refresh did not probe")
+                console.warn("DEXCOM_PROBE_RETRY_PASSED")
+                stop(); Qt.quit()
+            } catch (error) {
+                console.error("DEXCOM_PROBE_RETRY_FAILED: " + error)
+                stop(); Qt.quit()
+            }
+        }
+    }
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="dexcom-probe-") as tmp:
+            directory = Path(tmp)
+            marker = directory / "probe-ready"
+            bin_dir = directory / "bin"
+            bin_dir.mkdir()
+            helper = bin_dir / "python3"
+            helper.write_text("#!" + sys.executable + "\n" + r'''import json, os, sys, time
+from pathlib import Path
+sys.stdin.readline(4096)
+if "--source-tag" in sys.argv:
+    ready = Path(os.environ["PROBE_READY"])
+    if not ready.exists():
+        ready.write_text("hung")
+        time.sleep(30)
+    print(json.dumps({"ok": True, "sourceTag": "fixture"}))
+    raise SystemExit(0)
+sys.stdin.readline(4096)
+now = int(time.time())
+print(json.dumps({"ok": True, "mgdl": 120, "trend": "Flat", "ageSec": 0, "epochSec": now,
+    "sourceTag": "fixture", "stampedAt": "fixture", "history": [
+        {"epochSec": now, "mgdl": 120, "trend": "Flat", "ageSec": 0}]}))
+''')
+            helper.chmod(0o700)
+            config = directory / "shell.qml"
+            config.write_text(qml.replace("PLUGIN", json.dumps(ROOT.as_uri())))
+            env = {**os.environ, "QT_QPA_PLATFORM": "offscreen",
+                   "QT_QUICK_BACKEND": "software", "QT_QPA_PLATFORMTHEME": "",
+                   "WLR_BACKENDS": "headless",
+                   "XDG_RUNTIME_DIR": tmp, "XDG_CACHE_HOME": tmp,
+                   "XDG_STATE_HOME": tmp, "PROBE_READY": str(marker),
+                   "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", "")}
+            try:
+                result = subprocess.run([shutil.which("qs"), "-p", str(config)],
+                                        capture_output=True, text=True, timeout=20, env=env)
+            except subprocess.TimeoutExpired as exc:
+                self.fail(f"Quickshell timed out: {exc.stdout!r} {exc.stderr!r}")
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("DEXCOM_PROBE_RETRY_PASSED", output)
+            self.assertNotIn("DEXCOM_PROBE_RETRY_FAILED", output)
+
+    def test_missing_python3_shows_probe_error(self):
+        qml = r'''import QtQuick
+import Quickshell
+import PLUGIN as Dexcom
+ShellRoot {
+    readonly property var service: Dexcom.Service
+    property int ticks: 0
+    Component {
+        id: consumer
+        QtObject { Component.onCompleted: Dexcom.Service.attachWidget() }
+    }
+    Component.onCompleted: {
+        service.settings = {glucoseUnit: "mg/dL", refreshIntervalSec: 600}
+        consumer.createObject(this)
+    }
+    Timer {
+        interval: 40; repeat: true; running: true
+        onTriggered: {
+            ticks++
+            var message = service.lastError
+            if (message === "python3 not found") {
+                console.warn("DEXCOM_NO_PYTHON_PASSED")
+                stop(); Qt.quit()
+            }
+            if (ticks > 100) {
+                console.error("DEXCOM_NO_PYTHON_FAILED: " + message + " / " + service.status())
+                stop(); Qt.quit()
+            }
+        }
+    }
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="dexcom-nopy-") as tmp:
+            directory = Path(tmp)
+            empty = directory / "empty-bin"
+            empty.mkdir()
+            config = directory / "shell.qml"
+            config.write_text(qml.replace("PLUGIN", json.dumps(ROOT.as_uri())))
+            env = {**os.environ, "QT_QPA_PLATFORM": "offscreen",
+                   "QT_QUICK_BACKEND": "software", "QT_QPA_PLATFORMTHEME": "",
+                   "WLR_BACKENDS": "headless",
+                   "XDG_RUNTIME_DIR": tmp, "XDG_CACHE_HOME": tmp,
+                   "XDG_STATE_HOME": tmp, "PATH": str(empty)}
+            try:
+                result = subprocess.run([shutil.which("qs"), "-p", str(config)],
+                                        capture_output=True, text=True, timeout=15, env=env)
+            except subprocess.TimeoutExpired as exc:
+                self.fail(f"Quickshell timed out: {exc.stdout!r} {exc.stderr!r}")
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("DEXCOM_NO_PYTHON_PASSED", output)
+            self.assertNotIn("DEXCOM_NO_PYTHON_FAILED", output)
