@@ -37,6 +37,17 @@ Singleton {
   property int fetchGeneration: 0
   property string sourceTag: ""
   property string fetchSourceTag: ""
+  property int sourceEpoch: 1
+  property int probeEpoch: 0
+  property bool probeDrop: false
+  property bool probeRestartAfterDrop: false
+  property bool awaitingCredentials: false
+  property int probeAttempts: 0
+  property int probeFailureStreak: 0
+  property double probeNotBefore: 0
+  property int probeRetryEpoch: 0
+  property string probeError: ""
+  property bool probeStarted: false
   property string authBlockedTag: ""
   property int failureStreak: 0
   property bool restartAfterExit: false
@@ -148,8 +159,57 @@ Singleton {
   function handleCredentialsPathChange() {
     var path = credentialsPath
     if (path === trackedPath) return
+    var hadSource = trackedPath !== ""
     trackedPath = path
-    requestSourceTag()
+    if (hadSource) invalidateSource()
+    else requestSourceTag()
+  }
+
+  // Path changes drop the previous account before any probe returns. An
+  // in-flight fetch or probe is orphaned: its exit cannot apply.
+  function bumpSourceGeneration() {
+    var next = Math.max(sourceGeneration, sourceEpoch) + 1
+    sourceGeneration = next
+    sourceEpoch = next
+  }
+
+  function invalidateSource() {
+    bumpSourceGeneration()
+    sourceTag = ""
+    fetchSourceTag = ""
+    authBlockedTag = ""
+    failureStreak = 0
+    retryNotBefore = 0
+    probeFailureStreak = 0
+    probeNotBefore = 0
+    probeRetry.stop()
+    staleRefreshEpoch = -1
+    awaitingCredentials = true
+    clearDisplayedReading()
+    outputBuffer = ""
+    errorBuffer = ""
+    restartAfterExit = false
+    checking = false
+    canceling = true
+    fetchSerial++
+    fetchWatchdog.stop()
+    if (fetchProcess.running) fetchProcess.running = false
+    probeRestart = false
+    probeBuffer = ""
+    probeWatchdog.stop()
+    if (sourceTagProcess.running) {
+      probeDrop = true
+      probeRestartAfterDrop = true
+      sourceTagProcess.running = false
+    } else {
+      probeDrop = false
+      requestSourceTag()
+    }
+  }
+
+  function acceptProbe(raw, epoch) {
+    if (epoch !== sourceEpoch) return false
+    return applyProbe(raw)
   }
 
   // Returns true when an existing account was replaced. The first tag only
@@ -162,8 +222,12 @@ Singleton {
     retryNotBefore = 0
     authBlockedTag = ""
     failureStreak = 0
-    if (!hadSource) return false
-    sourceGeneration++
+    probeFailureStreak = 0
+    probeNotBefore = 0
+    probeRetry.stop()
+    awaitingCredentials = false
+    if (!hadSource) return true
+    bumpSourceGeneration()
     clearDisplayedReading()
     return true
   }
@@ -187,14 +251,14 @@ Singleton {
       return
     }
     restartAfterExit = false
-    refresh()
+    refreshFromTimer()
   }
 
   function settleStaleFetch() {
     var shouldRestart = restartAfterExit && attachedWidgets > 0 && !paused
     restartAfterExit = false
     checking = false
-    if (shouldRestart) Qt.callLater(root.refresh)
+    if (shouldRestart) Qt.callLater(root.refreshFromTimer)
   }
 
   function noteRetry(seconds) {
@@ -213,7 +277,36 @@ Singleton {
 
   function refreshFromTimer() {
     if (authBlockedTag !== "" && sourceTag === authBlockedTag) return
+    if (Date.now() < retryNotBefore) return
+    if (sourceTag === "") {
+      if (Date.now() < probeNotBefore || sourceTagProcess.running) return
+      requestSourceTag()
+      return
+    }
     refresh()
+  }
+
+  property bool probeFailureNoted: false
+
+  function noteProbeFailure(message) {
+    if (probeFailureNoted || probeEpoch !== sourceEpoch) return
+    probeFailureNoted = true
+    awaitingCredentials = false
+    lastError = message
+    var delay = DexcomModel.retryDelaySec(probeFailureStreak)
+    probeFailureStreak++
+    probeRetryEpoch = sourceEpoch
+    probeNotBefore = Date.now() + delay * 1000
+    probeRetry.interval = delay * 1000
+    probeRetry.restart()
+  }
+
+  function probeFailureMessage(exitCode, timedOut) {
+    if (timedOut) return "Couldn't check the credentials file (timed out)"
+    var err = String(probeError || "")
+    if (exitCode === 127 || err.indexOf("python3") >= 0 || err.indexOf("No such file") >= 0 || err.indexOf("not found") >= 0)
+      return "python3 not found"
+    return "Couldn't check the credentials file"
   }
 
   function requestSourceTag() {
@@ -226,11 +319,18 @@ Singleton {
     }
     probeCancel = false
     probeRestart = false
+    probeDrop = false
     activeProbe = ++probeSerial
+    probeEpoch = sourceEpoch
     probeBuffer = ""
     var line = credentialsPath + "\n"
     probeStdin = line
     probeTimedOut = false
+    probeStarted = false
+    probeFailureNoted = false
+    probeRetry.stop()
+    probeError = ""
+    probeAttempts++
     sourceTagProcess.command = ["python3", fetchScript, "--source-tag", "--credentials-stdin"]
     probeWatchdog.restart()
     sourceTagProcess.running = true
@@ -248,19 +348,45 @@ Singleton {
     }
   }
 
+  function orphanFetchForFileChange() {
+    // Same path, contents may have changed. Drop an in-flight fetch now.
+    // The reading stays until the probe says the account is different.
+    bumpSourceGeneration()
+    fetchSerial++
+    outputBuffer = ""
+    errorBuffer = ""
+    restartAfterExit = false
+    checking = false
+    canceling = true
+    fetchWatchdog.stop()
+    if (fetchProcess.running) fetchProcess.running = false
+  }
+
   function applyProbe(raw) {
     var text = String(raw || "").trim()
-    if (!text || text.length > 4096) return
+    if (!text || text.length > 4096) return false
     var data
     try {
       data = JSON.parse(text)
     } catch (e) {
-      return
+      return false
     }
-    if (!data || data.ok !== true || !data.sourceTag) return
+    if (!data || data.ok !== true || !data.sourceTag) return false
     var tag = String(data.sourceTag)
-    if (tag.length > 128) return
+    if (tag.length > 128) return false
+    if (tag === sourceTag) {
+      probeFailureStreak = 0
+      probeNotBefore = 0
+      probeRetry.stop()
+      awaitingCredentials = false
+      if (lastError.indexOf("Couldn't check the credentials") === 0 || lastError === "python3 not found")
+        lastError = ""
+      if (fetchProcess.running) restartAfterExit = true
+      else refreshFromTimer()
+      return true
+    }
     if (adoptSourceTag(tag)) restartGlucoseFetch()
+    return true
   }
 
   Component.onCompleted: touchClock()
@@ -273,7 +399,15 @@ Singleton {
   }
 
   function refresh() {
-    if (checking || paused || attachedWidgets === 0 || fetchProcess.running) return
+    if (paused || attachedWidgets === 0) return
+    if (checking || fetchProcess.running) return
+    if (sourceTag === "") {
+      probeFailureStreak = 0
+      probeNotBefore = 0
+      probeRetry.stop()
+      requestSourceTag()
+      return
+    }
     if (Date.now() < retryNotBefore) return
     checking = true
     lastError = ""
@@ -295,10 +429,10 @@ Singleton {
     ]
     timedOut = false
     fetchWatchdog.restart()
-    var line = credentialsPath + "\n"
-    fetchStdin = line
+    // Path, then the tag this fetch is allowed to serve. A different file does not log in.
+    fetchStdin = credentialsPath + "\n" + sourceTag + "\n"
     fetchProcess.running = true
-    fetchProcess.write(line)
+    fetchProcess.write(fetchStdin)
   }
 
   function togglePause() {
@@ -322,11 +456,12 @@ Singleton {
     if (paused) {
       stopFetch()
     } else {
-      refresh()
+      refreshFromTimer()
     }
   }
 
   function status() {
+    if (awaitingCredentials && mgdl < 0 && !paused) return "awaiting credentials check"
     return DexcomModel.readingStatus(
       mgdl, glucoseText, arrow, ageSec, ageText, readingState,
       history && history.length ? history.length : 0,
@@ -335,18 +470,15 @@ Singleton {
   }
 
   function applyFetchedResult(result) {
-    if (result.sourceTag && result.sourceTag !== sourceTag) {
-      if (sourceTag === "") {
-        sourceTag = result.sourceTag
-      } else {
-        var changed = adoptSourceTag(result.sourceTag)
-        checking = false
-        if (changed) restartGlucoseFetch()
-        return
-      }
-    }
-    if (result.ok && (!result.sourceTag || result.sourceTag !== sourceTag)) {
+    // Only a probe adopts an identity. A fetch for a tag we no longer hold is dropped.
+    if (!sourceTag || !result.sourceTag || result.sourceTag !== sourceTag) {
+      // A fetch never adopts an identity. A mismatch is a failed attempt:
+      // back off, then ask the probe which account is current.
       checking = false
+      if (result.sourceTag && sourceTag && result.sourceTag !== sourceTag) {
+        noteFailureBackoff()
+        requestSourceTag()
+      }
       return
     }
     checking = false
@@ -359,6 +491,7 @@ Singleton {
       checking = false
       return
     }
+    awaitingCredentials = false
     if (result.ok) {
       retryNotBefore = 0
       failureStreak = 0
@@ -407,7 +540,14 @@ Singleton {
       root.fetchStdin = ""
     }
     onExited: function(exitCode) {
-      if (root.fetchOutputSerial !== root.fetchSerial) return
+      if (root.fetchOutputSerial !== root.fetchSerial) {
+        // Orphaned by a path change. Do not apply. A newer probe may be
+        // waiting for this process to exit before it can fetch.
+        fetchWatchdog.stop()
+        root.canceling = false
+        if (root.restartAfterExit) root.settleStaleFetch()
+        return
+      }
       fetchWatchdog.stop()
       var generation = root.fetchGeneration
       var startedTag = root.fetchSourceTag
@@ -457,37 +597,70 @@ Singleton {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        if (root.probeDrop) return
         var raw = String(text || "")
         if (raw.length > 4096) raw = ""
         root.probeBuffer = raw
       }
     }
+    stderr: StdioCollector {
+      onStreamFinished: {
+        root.probeError = String(text || "").trim().slice(0, 300)
+      }
+    }
     onStarted: {
+      root.probeStarted = true
       if (root.probeStdin === "") return
       write(root.probeStdin)
       root.probeStdin = ""
     }
     onExited: function(exitCode) {
       probeWatchdog.stop()
+      var epoch = root.probeEpoch
       var serial = root.activeProbe
       var restart = root.probeRestart
       var canceled = root.probeCancel
       var timedOut = root.probeTimedOut
+      var drop = root.probeDrop
       root.probeRestart = false
       root.probeCancel = false
       root.probeTimedOut = false
+      if (drop) {
+        root.probeDrop = false
+        root.probeBuffer = ""
+        var again = root.probeRestartAfterDrop
+        root.probeRestartAfterDrop = false
+        if (again) root.requestSourceTag()
+        return
+      }
       if (restart) {
         root.requestSourceTag()
         return
       }
-      if (canceled || timedOut) return
-      if (serial !== root.activeProbe) return
-      root.applyProbe(root.probeBuffer)
+      if (canceled || epoch !== root.sourceEpoch || serial !== root.activeProbe) return
+      if (timedOut) {
+        root.noteProbeFailure("Couldn't check the credentials file (timed out)")
+        return
+      }
+      if (!root.acceptProbe(root.probeBuffer, epoch))
+        root.noteProbeFailure(root.probeFailureMessage(exitCode, false))
       root.probeBuffer = ""
     }
     onRunningChanged: {
-      if (running) return
-      // A failed probe start produces no tag. Leave the current source alone.
+      if (running || root.probeStarted || root.probeDrop || root.probeCancel) return
+      if (root.probeEpoch !== root.sourceEpoch) return
+      root.noteProbeFailure("python3 not found")
+    }
+  }
+
+  Timer {
+    id: probeRetry
+    interval: 90000
+    repeat: false
+    onTriggered: {
+      if (root.probeRetryEpoch !== root.sourceEpoch) return
+      if (root.paused || root.attachedWidgets === 0 || sourceTagProcess.running) return
+      root.requestSourceTag()
     }
   }
 
@@ -540,7 +713,10 @@ Singleton {
     preload: false
     watchChanges: true
     printErrors: false
-    onFileChanged: probeDebounce.restart()
+    onFileChanged: {
+      root.orphanFetchForFileChange()
+      probeDebounce.restart()
+    }
   }
 
   Timer {

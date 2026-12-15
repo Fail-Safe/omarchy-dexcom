@@ -10,7 +10,9 @@ import io
 import json
 import os
 import re
+import select
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -293,7 +295,8 @@ class LoadCredentialsTests(unittest.TestCase):
                 "region": "ous",
             }
         )
-        with unittest.mock.patch.object(df, "_read_private_file", return_value=raw):
+        with unittest.mock.patch.object(df, "_read_private_bytes", return_value=raw.encode()), \
+                unittest.mock.patch.object(df, "identity_source_tag", return_value="ab" * 32):
             creds = df.load_credentials(Path("/tmp/fake-creds.json"))
         self.assertEqual(creds["accountName"], "caregiver@example.com")
         self.assertEqual(creds["region"], "ous")
@@ -307,7 +310,8 @@ class LoadCredentialsTests(unittest.TestCase):
                 "region": "us",
             }
         )
-        with unittest.mock.patch.object(df, "_read_private_file", return_value=raw):
+        with unittest.mock.patch.object(df, "_read_private_bytes", return_value=raw.encode()), \
+                unittest.mock.patch.object(df, "identity_source_tag", return_value="ab" * 32):
             with unittest.mock.patch.object(df.sys.stdout, "write"):
                 with self.assertRaises(SystemExit) as raised:
                     df.load_credentials(Path("/tmp/fake-creds.json"))
@@ -321,7 +325,8 @@ class LoadCredentialsTests(unittest.TestCase):
                 "region": "eu",
             }
         )
-        with unittest.mock.patch.object(df, "_read_private_file", return_value=raw):
+        with unittest.mock.patch.object(df, "_read_private_bytes", return_value=raw.encode()), \
+                unittest.mock.patch.object(df, "identity_source_tag", return_value="ab" * 32):
             with unittest.mock.patch.object(df.sys.stdout, "write"):
                 with self.assertRaises(SystemExit) as raised:
                     df.load_credentials(Path("/tmp/fake-creds.json"))
@@ -340,9 +345,10 @@ class SessionCacheTests(unittest.TestCase):
         sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
         with tempfile.TemporaryDirectory() as tmp:
             cache_path = Path(tmp) / "session.json"
-            df.save_cached_session(cache_path, creds, sid)
+            tag = df.identity_source_tag(creds)
+            df.save_cached_session(cache_path, creds, sid, tag)
             self.assertEqual(cache_path.stat().st_mode & 0o777, 0o600)
-            loaded = df.load_cached_session(cache_path, creds)
+            loaded = df.load_cached_session(cache_path, creds, tag)
             self.assertEqual(loaded, sid)
 
     def test_rejects_mismatched_account(self):
@@ -358,8 +364,8 @@ class SessionCacheTests(unittest.TestCase):
         sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
         with tempfile.TemporaryDirectory() as tmp:
             cache_path = Path(tmp) / "session.json"
-            df.save_cached_session(cache_path, creds, sid)
-            self.assertIsNone(df.load_cached_session(cache_path, other))
+            df.save_cached_session(cache_path, creds, sid, df.identity_source_tag(creds))
+            self.assertIsNone(df.load_cached_session(cache_path, other, df.identity_source_tag(other)))
             self.assertFalse(cache_path.exists())
 
     def test_password_change_drops_session_cache(self):
@@ -376,12 +382,13 @@ class SessionCacheTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cache_dir = Path(tmp) / "omarchy-dexcom"
             cache_path = cache_dir / "session.json"
-            df.save_cached_session(cache_path, creds, sid)
+            tag = df.identity_source_tag(creds)
+            df.save_cached_session(cache_path, creds, sid, tag)
             self.assertEqual(cache_dir.stat().st_mode & 0o777, 0o700)
             stored = cache_path.read_text()
             self.assertNotIn("secret-password", stored)
             self.assertIn("sourceTag", stored)
-            self.assertIsNone(df.load_cached_session(cache_path, other))
+            self.assertIsNone(df.load_cached_session(cache_path, other, df.identity_source_tag(other)))
             self.assertFalse(cache_path.exists())
 
 
@@ -448,7 +455,8 @@ class SessionRecoveryTests(unittest.TestCase):
             cache_path = Path(tmp) / "session.json"
             df._write_private_json(credentials_path, creds)
             loaded_creds = df.load_credentials(credentials_path)
-            df.save_cached_session(cache_path, loaded_creds, old_session)
+            tag = df.identity_source_tag(loaded_creds)
+            df.save_cached_session(cache_path, loaded_creds, old_session, tag)
             output = io.StringIO()
             argv = ["dexcom_fetch.py", "--credentials", str(credentials_path),
                     "--session-cache", str(cache_path)]
@@ -457,7 +465,7 @@ class SessionRecoveryTests(unittest.TestCase):
                     unittest.mock.patch.object(df.urllib.request, "urlopen", side_effect=respond):
                 with self.assertRaises(SystemExit) as raised:
                     df.main()
-            cached_session = df.load_cached_session(cache_path, loaded_creds)
+            cached_session = df.load_cached_session(cache_path, loaded_creds, tag)
         return raised.exception.code, json.loads(output.getvalue()), cached_session, requests
 
     def test_invalid_cached_session_recovers_and_replaces_cache(self):
@@ -883,6 +891,94 @@ class AuthAndCacheHardeningTests(unittest.TestCase):
                 else:
                     os.environ["XDG_CACHE_HOME"] = previous
 
+    def test_expected_tag_mismatch_reads_once_and_does_not_log_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            previous = os.environ.get("XDG_CACHE_HOME")
+            os.environ["XDG_CACHE_HOME"] = tmp
+            try:
+                creds = Path(tmp) / "creds.json"
+                df._write_private_json(creds, {
+                    "accountName": "caregiver@example.com",
+                    "password": "secret-password",
+                    "region": "us",
+                })
+                reads = {"n": 0}
+                original = df._read_private_bytes
+
+                def counting(path, **kwargs):
+                    if Path(path) == creds:
+                        reads["n"] += 1
+                    return original(path, **kwargs)
+
+                output = io.StringIO()
+                argv = [
+                    "dexcom_fetch.py",
+                    "--credentials", str(creds),
+                    "--expect-tag", "f" * 64,
+                    "--session-cache", str(Path(tmp) / "session.json"),
+                ]
+                with unittest.mock.patch.object(df, "_read_private_bytes", side_effect=counting), \
+                        unittest.mock.patch.object(df, "login") as login, \
+                        unittest.mock.patch.object(df.sys, "argv", argv), \
+                        unittest.mock.patch.object(df.sys, "stdout", output):
+                    with self.assertRaises(SystemExit) as raised:
+                        df.main()
+                self.assertEqual(raised.exception.code, 1)
+                login.assert_not_called()
+                self.assertEqual(reads["n"], 1)
+                payload = json.loads(output.getvalue())
+                self.assertTrue(payload["sourceChanged"])
+                self.assertNotEqual(payload["sourceTag"], "f" * 64)
+                self.assertFalse((Path(tmp) / "session.json").exists())
+            finally:
+                if previous is None:
+                    os.environ.pop("XDG_CACHE_HOME", None)
+                else:
+                    os.environ["XDG_CACHE_HOME"] = previous
+
+    def test_open_stdin_delivers_the_expected_tag_without_waiting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            creds = Path(tmp) / "creds.json"
+            df._write_private_json(creds, {
+                "accountName": "caregiver@example.com",
+                "password": "secret-password",
+                "region": "us",
+            })
+            env = {**os.environ, "XDG_CACHE_HOME": tmp}
+            proc = subprocess.Popen(
+                [sys.executable, str(MODULE_PATH), "--credentials-stdin",
+                 "--session-cache", str(Path(tmp) / "session.json")],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            started = time.monotonic()
+            proc.stdin.write((str(creds) + "\n" + ("f" * 64) + "\n").encode())
+            proc.stdin.flush()
+            ready, _, _ = select.select([proc.stdout], [], [], 2)
+            elapsed = time.monotonic() - started
+            self.assertTrue(ready, "helper did not answer while stdin stayed open")
+            line = proc.stdout.readline()
+            proc.kill()
+            proc.stdin.close()
+            proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+            proc.wait(timeout=2)
+            self.assertLess(elapsed, 0.8)
+            payload = json.loads(line.decode())
+            self.assertTrue(payload["sourceChanged"])
+            self.assertEqual(payload["error"], "Credentials changed during fetch")
+            self.assertFalse((Path(tmp) / "session.json").exists())
+
+    def test_stdin_lines_need_a_newline_before_the_deadline(self):
+        self.assertEqual(df._stdin_lines(b"/tmp/creds.json\n" + b"ab" * 32 + b"\n", 2, False),
+                         ["/tmp/creds.json", "ab" * 32])
+        self.assertIsNone(df._stdin_lines(b"/tmp/creds.json\n", 2, False))
+        self.assertEqual(df._stdin_lines(b"/tmp/creds.json\n", 1, False), ["/tmp/creds.json"])
+
     def test_stdin_path_times_out(self):
         output = io.StringIO()
         argv = ["dexcom_fetch.py", "--source-tag", "--credentials-stdin"]
@@ -938,10 +1034,11 @@ class AuthAndCacheHardeningTests(unittest.TestCase):
                 "region": "us",
             })
             cache = Path(tmp) / "session.json"
-            tags = iter(["a" * 64, "b" * 64])
+            first = df.read_credentials_snapshot(creds)
+            second = df.CredentialSnapshot("b" * 64)
             output = io.StringIO()
             argv = ["dexcom_fetch.py", "--credentials", str(creds), "--session-cache", str(cache)]
-            with unittest.mock.patch.object(df, "compute_source_tag", side_effect=lambda _path: next(tags)), \
+            with unittest.mock.patch.object(df, "read_credentials_snapshot", side_effect=[first, second]), \
                     unittest.mock.patch.object(df, "login", return_value="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"), \
                     unittest.mock.patch.object(df, "read_glucose", return_value=([{"Value": 110, "Trend": "Flat", "WT": "Date(1700000000000)"}], None)), \
                     unittest.mock.patch.object(df.sys, "argv", argv), \

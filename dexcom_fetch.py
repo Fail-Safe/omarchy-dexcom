@@ -311,34 +311,32 @@ def _write_private_json(path: Path, payload: dict) -> None:
         raise
 
 
-def load_credentials(path: Path) -> dict:
-    try:
-        raw = _read_private_file(path, max_bytes=MAX_CREDENTIAL_BYTES, label="Credentials file")
-    except UnicodeDecodeError:
-        emit({"ok": False, "error": "Credentials file is not valid UTF-8"}, 2)
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        emit({"ok": False, "error": "Credentials file is not valid JSON"}, 2)
-    if not isinstance(data, dict):
-        emit({"ok": False, "error": "Credentials file must be a JSON object"}, 2)
+class CredentialSnapshot:
+    """One validated read of the credentials file.
+
+    `tag` is the source identity or a status (`missing`, `invalid`, `too_large`,
+    `unreadable`). `creds` is set only when that same byte string is a usable
+    login. Nothing here reads the file again.
+    """
+
+    def __init__(self, tag: str, creds: dict | None = None, problem: str | None = None):
+        self.tag = tag
+        self.creds = creds
+        self.problem = problem
+
+
+def _creds_from_mapping(data: dict) -> tuple[dict | None, str | None]:
     account = str(data.get("accountName") or data.get("username") or "").strip()
     password = str(data.get("password") or "")
     region = str(data.get("region") or "us").strip().lower()
     application_id = str(data.get("applicationId") or APP_ID).strip() or APP_ID
     account_id = str(data.get("accountId") or "").strip()
     if not account or not password:
-        emit({"ok": False, "error": "Credentials need accountName and password"}, 2)
+        return None, "Credentials need accountName and password"
     if account.lower() in PLACEHOLDER_ACCOUNTS or password.lower() in PLACEHOLDER_PASSWORDS:
-        emit(
-            {
-                "ok": False,
-                "error": "Edit ~/.config/omarchy/dexcom-share.json with your Dexcom Share login",
-            },
-            2,
-        )
+        return None, "Edit ~/.config/omarchy/dexcom-share.json with your Dexcom Share login"
     if region not in HOSTS:
-        emit({"ok": False, "error": "region must be us or ous"}, 2)
+        return None, "region must be us or ous"
     return {
         "accountName": account,
         "password": password,
@@ -346,7 +344,47 @@ def load_credentials(path: Path) -> dict:
         "applicationId": application_id,
         "accountId": account_id,
         "base": HOSTS[region],
-    }
+    }, None
+
+
+def snapshot_from_bytes(raw: bytes) -> CredentialSnapshot:
+    """Derive the source tag and the login from one byte string."""
+    try:
+        data = json.loads(raw.decode("utf-8", errors="strict"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return CredentialSnapshot("invalid")
+    if not isinstance(data, dict):
+        return CredentialSnapshot("invalid")
+    try:
+        tag = identity_source_tag(data)
+    except (PrivateReadError, OSError):
+        return CredentialSnapshot("unreadable")
+    creds, problem = _creds_from_mapping(data)
+    return CredentialSnapshot(tag, creds, problem)
+
+
+def read_credentials_snapshot(path: Path) -> CredentialSnapshot:
+    """Read the credentials file once. The tag describes these exact bytes."""
+    try:
+        raw = _read_private_bytes(path, max_bytes=MAX_CREDENTIAL_BYTES, label="Credentials file")
+    except PrivateReadError as exc:
+        return CredentialSnapshot(exc.tag)
+    return snapshot_from_bytes(raw)
+
+
+def load_credentials(path: Path) -> dict:
+    snap = read_credentials_snapshot(path)
+    if snap.creds is None:
+        emit(
+            {
+                "ok": False,
+                "error": snap.problem or _credential_problem(snap.tag, path),
+                "sourceTag": snap.tag,
+                "retryAfterSec": 0,
+            },
+            2,
+        )
+    return snap.creds
 
 
 def _dexcom_code(payload: object) -> str | None:
@@ -772,20 +810,7 @@ def identity_source_tag(data: dict, key: bytes | None = None) -> str:
 
 def compute_source_tag(path: Path) -> str:
     """Classify a credentials file without returning its contents."""
-    try:
-        raw = _read_private_bytes(path, max_bytes=MAX_CREDENTIAL_BYTES, label="Credentials file")
-    except PrivateReadError as exc:
-        return exc.tag
-    try:
-        data = json.loads(raw.decode("utf-8", errors="strict"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return "invalid"
-    if not isinstance(data, dict):
-        return "invalid"
-    try:
-        return identity_source_tag(data)
-    except (PrivateReadError, OSError):
-        return "unreadable"
+    return read_credentials_snapshot(path).tag
 
 
 def _unlink_regular_owned(path: Path) -> None:
@@ -804,17 +829,20 @@ def _unlink_regular_owned(path: Path) -> None:
         os.close(fd)
 
 
-def load_cached_session(cache_path: Path, creds: dict) -> str | None:
-    if not cache_path.exists():
+def load_cached_session(cache_path: Path, creds: dict, snapshot_tag: str) -> str | None:
+    """Return a cached session only when its stored tag is this snapshot's tag."""
+    try:
+        raw = _read_private_bytes(cache_path, max_bytes=MAX_CREDENTIAL_BYTES, label="Session cache")
+    except PrivateReadError as exc:
+        if exc.tag != "missing":
+            _unlink_regular_owned(cache_path)
         return None
     try:
-        expected = identity_source_tag(creds)
-        raw = _read_private_bytes(cache_path, max_bytes=MAX_CREDENTIAL_BYTES, label="Session cache")
         cached = json.loads(raw.decode("utf-8", errors="strict"))
-    except (PrivateReadError, UnicodeDecodeError, json.JSONDecodeError, TypeError, OSError):
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
         _unlink_regular_owned(cache_path)
         return None
-    if not isinstance(cached, dict) or cached.get("sourceTag") != expected:
+    if not isinstance(cached, dict) or cached.get("sourceTag") != snapshot_tag:
         _unlink_regular_owned(cache_path)
         return None
     if (
@@ -826,7 +854,7 @@ def load_cached_session(cache_path: Path, creds: dict) -> str | None:
     return None
 
 
-def save_cached_session(cache_path: Path, creds: dict, session_id: str) -> None:
+def save_cached_session(cache_path: Path, creds: dict, session_id: str, snapshot_tag: str) -> None:
     try:
         _write_private_json(
             cache_path,
@@ -834,7 +862,7 @@ def save_cached_session(cache_path: Path, creds: dict, session_id: str) -> None:
                 "accountName": creds["accountName"],
                 "region": creds["region"],
                 "sessionId": session_id,
-                "sourceTag": identity_source_tag(creds),
+                "sourceTag": snapshot_tag,
             },
         )
     except OSError:
@@ -864,25 +892,79 @@ def _emit_failure(message: str, creds: dict | None, source_tag: str, code: int, 
     emit(payload, code)
 
 
-def _read_stdin_path() -> bytes:
-    """Read one credentials path from stdin, or fail after 5 seconds."""
-    buffer = sys.stdin.buffer
+MAX_STDIN_REQUEST = 8192
+_EXPECT_TAG_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _stdin_lines(blob: bytes, needed: int, eof: bool) -> list[str] | None:
+    """Split one stdin buffer. None if a required line never arrived."""
+    if len(blob) > MAX_STDIN_REQUEST or needed < 1:
+        return None
+    newlines = blob.count(b"\n")
+    parts = blob.split(b"\n")
+    if newlines >= needed or (eof and newlines == needed - 1 and parts[needed - 1] != b""):
+        return [parts[index].decode("utf-8", errors="replace").strip() for index in range(needed)]
+    return None
+
+
+def _valid_expect_tag(tag: str) -> bool:
+    return tag in SOURCE_TAG_STATES or _EXPECT_TAG_RE.fullmatch(tag) is not None
+
+
+def _read_stdin_bytes(lines_needed: int) -> tuple[bytes, bool]:
+    """Read stdin with os.read so one readline cannot hide the next line.
+
+    One 5 s deadline for the whole request. Stops at the needed newlines, EOF,
+    or the size cap. Stdin is left open; nothing here waits for it to close.
+    """
+    deadline = time.monotonic() + STDIN_PATH_WAIT_SEC
+    stream = getattr(sys.stdin, "buffer", sys.stdin)
     try:
-        readable, _, _ = select.select([buffer], [], [], STDIN_PATH_WAIT_SEC)
-    except (TypeError, ValueError, OSError):
-        # A non-file stdin (tests) cannot be waited on. Read it directly.
-        readable = [buffer]
-    if not readable:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        try:
+            data = stream.read(MAX_STDIN_REQUEST)
+        except Exception:
+            data = b""
+        return data if isinstance(data, bytes) else str(data).encode(), True
+    blob = b""
+    eof = False
+    while blob.count(b"\n") < lines_needed and len(blob) <= MAX_STDIN_REQUEST:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            readable, _, _ = select.select([fd], [], [], remaining)
+        except (TypeError, ValueError, OSError):
+            break
+        if not readable:
+            break
+        try:
+            chunk = os.read(fd, max(1, MAX_STDIN_REQUEST + 1 - len(blob)))
+        except OSError:
+            break
+        if not chunk:
+            eof = True
+            break
+        blob += chunk
+    return blob, eof
+
+
+def _read_stdin_request(lines_needed: int) -> list[str]:
+    blob, eof = _read_stdin_bytes(lines_needed)
+    parsed = _stdin_lines(blob, lines_needed, eof)
+    if parsed is None:
+        missing_tag = lines_needed > 1 and b"\n" in blob
         emit(
             {
                 "ok": False,
-                "error": "Credentials path was not provided",
+                "error": "Expected credentials tag was missing" if missing_tag else "Credentials path was not provided",
                 "sourceTag": "unreadable",
                 "retryAfterSec": 0,
             },
             2,
         )
-    return buffer.readline(MAX_STDIN_PATH + 1)
+    return parsed
 
 
 def _run() -> None:
@@ -919,10 +1001,17 @@ def _run() -> None:
         action="store_true",
         help="Print only a source tag for the credentials file and exit",
     )
+    parser.add_argument(
+        "--expect-tag",
+        default="",
+        help="Tag the caller believes is current. A different snapshot does not log in.",
+    )
     args = parser.parse_args()
+    expected_tag = args.expect_tag.strip()
     if args.credentials_stdin:
-        line = _read_stdin_path()
-        if len(line) > MAX_STDIN_PATH or not line.strip():
+        needed = 1 if args.source_tag else 2
+        path_line, *rest = _read_stdin_request(needed)
+        if not path_line or len(path_line) > MAX_STDIN_PATH:
             emit(
                 {
                     "ok": False,
@@ -932,20 +1021,52 @@ def _run() -> None:
                 },
                 2,
             )
-        credentials_path = Path(line.decode("utf-8", errors="replace").strip()).expanduser()
+        credentials_path = Path(path_line).expanduser()
+        if not args.source_tag:
+            stdin_tag = rest[0] if rest else ""
+            if not _valid_expect_tag(stdin_tag):
+                emit(
+                    {
+                        "ok": False,
+                        "error": "Expected credentials tag was missing",
+                        "sourceTag": "unreadable",
+                        "retryAfterSec": 0,
+                    },
+                    2,
+                )
+            expected_tag = stdin_tag
     else:
         credentials_path = Path(args.credentials).expanduser()
-    source_tag = compute_source_tag(credentials_path)
+    snap = read_credentials_snapshot(credentials_path)
     if args.source_tag:
-        emit({"ok": True, "sourceTag": source_tag}, 0)
-    if source_tag in SOURCE_TAG_STATES:
-        _emit_failure(_credential_problem(source_tag, credentials_path), None, source_tag, 2, login=False)
+        emit({"ok": True, "sourceTag": snap.tag}, 0)
+    if snap.tag in SOURCE_TAG_STATES or snap.creds is None:
+        _emit_failure(
+            snap.problem or _credential_problem(snap.tag, credentials_path),
+            snap.creds,
+            snap.tag,
+            2,
+            login=False,
+        )
+    if expected_tag and expected_tag != snap.tag:
+        emit(
+            {
+                "ok": False,
+                "sourceChanged": True,
+                "error": "Credentials changed during fetch",
+                "sourceTag": snap.tag,
+                "retryAfterSec": 0,
+            },
+            1,
+        )
+    source_tag = snap.tag
+    creds = snap.creds
+    assert creds is not None
     minutes = max(5, min(1440, int(args.minutes)))
     max_count = max(1, min(288, int(args.max_count)))
-    creds = load_credentials(credentials_path)
     cache_path = Path(args.session_cache).expanduser()
 
-    session_id = load_cached_session(cache_path, creds)
+    session_id = load_cached_session(cache_path, creds, source_tag)
     if not session_id:
         session_id = login(creds, source_tag)
 
@@ -954,13 +1075,14 @@ def _run() -> None:
         # One re-login per process. A rejected login does not try again here.
         session_id = login(creds, source_tag)
         entries, error = read_glucose(creds, session_id, minutes=minutes, max_count=max_count)
-    fresh_tag = compute_source_tag(credentials_path)
-    if fresh_tag != source_tag:
+    fresh = read_credentials_snapshot(credentials_path)
+    if fresh.tag != source_tag:
         emit(
             {
                 "ok": False,
+                "sourceChanged": True,
                 "error": "Credentials changed during fetch",
-                "sourceTag": fresh_tag,
+                "sourceTag": fresh.tag,
                 "retryAfterSec": 0,
             },
             1,
@@ -974,7 +1096,7 @@ def _run() -> None:
             login=False,
         )
 
-    save_cached_session(cache_path, creds, session_id)
+    save_cached_session(cache_path, creds, session_id, source_tag)
     payload = normalize(entries)
     payload["sourceTag"] = source_tag
     emit(payload, 0)
