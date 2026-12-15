@@ -37,6 +37,11 @@ Singleton {
   property int fetchGeneration: 0
   property string sourceTag: ""
   property string fetchSourceTag: ""
+  property int sourceEpoch: 1
+  property int probeEpoch: 0
+  property bool probeDrop: false
+  property bool probeRestartAfterDrop: false
+  property bool awaitingCredentials: false
   property string authBlockedTag: ""
   property int failureStreak: 0
   property bool restartAfterExit: false
@@ -148,8 +153,49 @@ Singleton {
   function handleCredentialsPathChange() {
     var path = credentialsPath
     if (path === trackedPath) return
+    var hadSource = trackedPath !== ""
     trackedPath = path
-    requestSourceTag()
+    if (hadSource) invalidateSource()
+    else requestSourceTag()
+  }
+
+  // Path changes drop the previous account before any probe returns. An
+  // in-flight fetch or probe is orphaned: its exit cannot apply.
+  function invalidateSource() {
+    sourceEpoch++
+    sourceGeneration = sourceEpoch
+    sourceTag = ""
+    fetchSourceTag = ""
+    authBlockedTag = ""
+    failureStreak = 0
+    retryNotBefore = 0
+    staleRefreshEpoch = -1
+    awaitingCredentials = true
+    clearDisplayedReading()
+    outputBuffer = ""
+    errorBuffer = ""
+    restartAfterExit = false
+    checking = false
+    canceling = true
+    fetchSerial++
+    fetchWatchdog.stop()
+    if (fetchProcess.running) fetchProcess.running = false
+    probeRestart = false
+    probeBuffer = ""
+    probeWatchdog.stop()
+    if (sourceTagProcess.running) {
+      probeDrop = true
+      probeRestartAfterDrop = true
+      sourceTagProcess.running = false
+    } else {
+      probeDrop = false
+      requestSourceTag()
+    }
+  }
+
+  function acceptProbe(raw, epoch) {
+    if (epoch !== sourceEpoch) return
+    applyProbe(raw)
   }
 
   // Returns true when an existing account was replaced. The first tag only
@@ -162,8 +208,10 @@ Singleton {
     retryNotBefore = 0
     authBlockedTag = ""
     failureStreak = 0
-    if (!hadSource) return false
+    awaitingCredentials = false
+    if (!hadSource) return true
     sourceGeneration++
+    sourceEpoch = sourceGeneration
     clearDisplayedReading()
     return true
   }
@@ -226,7 +274,9 @@ Singleton {
     }
     probeCancel = false
     probeRestart = false
+    probeDrop = false
     activeProbe = ++probeSerial
+    probeEpoch = sourceEpoch
     probeBuffer = ""
     var line = credentialsPath + "\n"
     probeStdin = line
@@ -274,6 +324,7 @@ Singleton {
 
   function refresh() {
     if (checking || paused || attachedWidgets === 0 || fetchProcess.running) return
+    if (sourceTag === "") return
     if (Date.now() < retryNotBefore) return
     checking = true
     lastError = ""
@@ -295,10 +346,10 @@ Singleton {
     ]
     timedOut = false
     fetchWatchdog.restart()
-    var line = credentialsPath + "\n"
-    fetchStdin = line
+    // Path, then the tag this fetch is allowed to serve. A different file does not log in.
+    fetchStdin = credentialsPath + "\n" + sourceTag + "\n"
     fetchProcess.running = true
-    fetchProcess.write(line)
+    fetchProcess.write(fetchStdin)
   }
 
   function togglePause() {
@@ -327,6 +378,7 @@ Singleton {
   }
 
   function status() {
+    if (awaitingCredentials && mgdl < 0 && !paused) return "awaiting credentials check"
     return DexcomModel.readingStatus(
       mgdl, glucoseText, arrow, ageSec, ageText, readingState,
       history && history.length ? history.length : 0,
@@ -335,17 +387,14 @@ Singleton {
   }
 
   function applyFetchedResult(result) {
-    if (result.sourceTag && result.sourceTag !== sourceTag) {
-      if (sourceTag === "") {
-        sourceTag = result.sourceTag
-      } else {
+    // Only a probe adopts an identity. A fetch for a tag we no longer hold is dropped.
+    if (!sourceTag || !result.sourceTag || result.sourceTag !== sourceTag) {
+      if (result.sourceTag && sourceTag && result.sourceTag !== sourceTag) {
         var changed = adoptSourceTag(result.sourceTag)
         checking = false
         if (changed) restartGlucoseFetch()
         return
       }
-    }
-    if (result.ok && (!result.sourceTag || result.sourceTag !== sourceTag)) {
       checking = false
       return
     }
@@ -359,6 +408,7 @@ Singleton {
       checking = false
       return
     }
+    awaitingCredentials = false
     if (result.ok) {
       retryNotBefore = 0
       failureStreak = 0
@@ -407,7 +457,14 @@ Singleton {
       root.fetchStdin = ""
     }
     onExited: function(exitCode) {
-      if (root.fetchOutputSerial !== root.fetchSerial) return
+      if (root.fetchOutputSerial !== root.fetchSerial) {
+        // Orphaned by a path change. Do not apply. A newer probe may be
+        // waiting for this process to exit before it can fetch.
+        fetchWatchdog.stop()
+        root.canceling = false
+        if (root.restartAfterExit) root.settleStaleFetch()
+        return
+      }
       fetchWatchdog.stop()
       var generation = root.fetchGeneration
       var startedTag = root.fetchSourceTag
@@ -457,6 +514,7 @@ Singleton {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        if (root.probeDrop) return
         var raw = String(text || "")
         if (raw.length > 4096) raw = ""
         root.probeBuffer = raw
@@ -469,20 +527,30 @@ Singleton {
     }
     onExited: function(exitCode) {
       probeWatchdog.stop()
+      var epoch = root.probeEpoch
       var serial = root.activeProbe
       var restart = root.probeRestart
       var canceled = root.probeCancel
       var timedOut = root.probeTimedOut
+      var drop = root.probeDrop
       root.probeRestart = false
       root.probeCancel = false
       root.probeTimedOut = false
+      if (drop) {
+        root.probeDrop = false
+        root.probeBuffer = ""
+        var again = root.probeRestartAfterDrop
+        root.probeRestartAfterDrop = false
+        if (again) root.requestSourceTag()
+        return
+      }
       if (restart) {
         root.requestSourceTag()
         return
       }
       if (canceled || timedOut) return
-      if (serial !== root.activeProbe) return
-      root.applyProbe(root.probeBuffer)
+      if (serial !== root.activeProbe || epoch !== root.sourceEpoch) return
+      root.acceptProbe(root.probeBuffer, epoch)
       root.probeBuffer = ""
     }
     onRunningChanged: {

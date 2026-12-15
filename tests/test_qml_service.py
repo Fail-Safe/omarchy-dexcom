@@ -499,7 +499,16 @@ ShellRoot {
                     stage++; ticks = 0; break
                 case 1:
                     if (!(started() >= 2 && service.checking)) return
+                    var epoch = service.sourceEpoch
+                    var beforeGen = service.sourceGeneration
                     usePath(pathB)
+                    verify(service.mgdl === -1 && service.epochSec === -1, "path change did not clear in the same tick")
+                    verify(service.history.length === 0 && service.stampedAt === "" && service.sourceTag === "",
+                        "path change left the old identity on screen")
+                    verify(service.sourceGeneration !== beforeGen, "generation not bumped")
+                    verify(service.status() === "awaiting credentials check", "status " + service.status())
+                    service.acceptProbe('{"ok":true,"sourceTag":"stale-probe"}', epoch)
+                    verify(service.sourceTag !== "stale-probe" && service.mgdl === -1, "old probe was applied")
                     stage++; ticks = 0; break
                 case 2:
                     if (service.stampedAt === pathA) return
